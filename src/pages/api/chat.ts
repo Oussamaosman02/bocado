@@ -15,7 +15,7 @@ export const POST: APIRoute = async ({ request }) => {
   const history: ChatTurn[] = (Array.isArray(b.history) ? b.history : [])
     .filter((h: any) => (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string')
     .slice(-12)
-    .map((h: any) => ({ role: h.role, content: h.content.slice(0, 6000), ctx: typeof h.ctx === 'string' ? h.ctx.slice(0, 1500) : undefined }));
+    .map((h: any) => ({ role: h.role, content: h.content.slice(0, 6000), ctx: typeof h.ctx === 'string' ? h.ctx.slice(0, 5000) : undefined }));
   if (!history.length || history.at(-1)!.role !== 'user') return json({ error: 'history must end with a user message' }, 400);
   const lat = Number(b.lat);
   const lon = Number(b.lon);

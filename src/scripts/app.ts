@@ -170,12 +170,19 @@ function distLabel(m: number | null) {
 }
 const metersLabel = (m: number) => (m < 1000 ? `${m} m` : `${(m / 1000).toFixed(1)} km`);
 
-async function api<T>(path: string, body?: unknown): Promise<T> {
-  const r = await fetch(path, {
-    method: body ? 'POST' : 'GET',
-    headers: { 'content-type': 'application/json', 'x-app-key': key },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+async function api<T>(path: string, body?: unknown, timeoutMs = 0): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'content-type': 'application/json', 'x-app-key': key },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
+    });
+  } catch (e: any) {
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') throw new Error('Google is answering very slowly right now. Try again in a moment.');
+    throw new Error('No connection. Check your internet and try again.');
+  }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401) {
     renderGate();
@@ -966,7 +973,7 @@ async function openPlace(p: Place) {
       </div>
       <div class="actions" id="pActions"></div>
       <div id="pAi"></div>
-      <div id="pMore"><div class="card"><div class="skeleton"></div><div class="skeleton" style="width:70%"></div><div class="skeleton" style="width:50%"></div></div></div>
+      <div id="pMore"></div>
     </div>`;
   (body.querySelector('.back') as HTMLElement).onclick = () => closeDialog('placeDlg');
   const ht = body.querySelector('.heart-top') as HTMLElement;
@@ -976,8 +983,19 @@ async function openPlace(p: Place) {
   openDialog('placeDlg');
   $('placeDlg').scrollTop = 0;
 
+  await loadProfile(p);
+}
+
+/** Photos, hours, menu & reviews from Google. Can be slow (the scraper sometimes takes 30 s+), so say so and allow a retry. */
+async function loadProfile(p: Place) {
+  $('pMore').innerHTML = `<div class="card"><div class="muted" id="pLoadNote"><span class="spinner"></span> Loading photos, hours & menu from Google…</div><div class="skeleton"></div><div class="skeleton" style="width:70%"></div><div class="skeleton" style="width:50%"></div></div>`;
+  const slow = setTimeout(() => {
+    const n = document.getElementById('pLoadNote');
+    if (n && currentPlace?.id === p.id) n.innerHTML = `<span class="spinner"></span> Google is slow right now, still trying… (the AI check above works independently)`;
+  }, 9000);
   try {
-    const pr = await api<Profile>(`/api/place?id=${encodeURIComponent(p.id)}`);
+    const pr = await api<Profile>(`/api/place?id=${encodeURIComponent(p.id)}`, undefined, 60_000);
+    clearTimeout(slow);
     if (currentPlace?.id !== p.id) return;
     renderProfile(p, pr);
     const r = await api<{ reviews: NonNullable<Profile['reviewList']> }>(`/api/place?id=${encodeURIComponent(p.id)}&part=reviews`).catch(() => null);
@@ -985,7 +1003,11 @@ async function openPlace(p: Place) {
     pr.reviewList = r?.reviews ?? [];
     renderProfile(p, pr);
   } catch (e: any) {
-    if (currentPlace?.id === p.id) $('pMore').innerHTML = `<p class="diet-no">${esc(e.message)}</p>`;
+    clearTimeout(slow);
+    if (currentPlace?.id === p.id) {
+      $('pMore').innerHTML = `<div class="card"><p class="diet-no">${esc(e.message)}</p><button class="ghost" id="pRetry">Try again</button></div>`;
+      $('pRetry').onclick = () => loadProfile(p);
+    }
   }
 }
 
@@ -1033,7 +1055,11 @@ async function runAi(p: Place) {
   box.innerHTML = `<div class="card"><div><span class="spinner"></span> Reading the menu photos, reviews and Chinese travellers' notes…</div><div class="skeleton"></div><div class="skeleton" style="width:60%"></div></div>`;
   box.scrollIntoView({ behavior: 'smooth', block: 'center' });
   try {
-    const a = await api<Analysis>('/api/analyze', { placeId: p.id, prefs, query: lastQuery });
+    const slow = setTimeout(() => {
+      const c = box.querySelector('.card > div');
+      if (c && currentPlace?.id === p.id) c.innerHTML = `<span class="spinner"></span> Google is slow right now, still working… (up to a minute)`;
+    }, 25_000);
+    const a = await api<Analysis>('/api/analyze', { placeId: p.id, prefs, query: lastQuery }, 120_000).finally(() => clearTimeout(slow));
     analyses[p.id] = a;
     analyses = Object.fromEntries(Object.entries(analyses).slice(-120));
     store.set('analyses', analyses);

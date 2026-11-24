@@ -823,3 +823,6 @@ dialog.viewer::backdrop { background: #000; }
 .conv-archived summary { cursor: pointer; padding: 8px 10px; color: var(--muted); font-weight: 600; font-size: 14px; }
 .conv-archived[hidden] { display: none; }
 .msg.busy-note { color: var(--muted); }
+
+/* place page: loading note above the skeleton */
+#pLoadNote { color: var(--muted); font-size: 13px; margin-bottom: 10px; display: flex; gap: 8px; align-items: center; }
