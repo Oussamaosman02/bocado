@@ -13,11 +13,12 @@ export async function monidRun<T = any>(
   provider: string,
   endpoint: string,
   input: RunInput,
-  opts: { maxCost?: number; timeoutMs?: number } = {},
+  opts: { maxCost?: number; timeoutMs?: number; attempts?: number } = {},
 ): Promise<T> {
   let last: unknown;
+  const attempts = opts.attempts ?? 2;
   // One quick retry only: when the provider is having a bad minute, waiting longer just hangs the chat.
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const t0 = Date.now();
       const out = await monidRunOnce<T>(provider, endpoint, input, opts);
@@ -26,7 +27,7 @@ export async function monidRun<T = any>(
     } catch (e) {
       last = e;
       const transient = e instanceof TransientError || (e as Error)?.name === 'TimeoutError' || (e as Error)?.name === 'TypeError';
-      if (!transient) throw e;
+      if (!transient || attempt === attempts - 1) throw e;
       console.warn(JSON.stringify({ monid: endpoint, retry: attempt + 1, error: String((e as Error).message).slice(0, 120) }));
       await new Promise((r) => setTimeout(r, 700));
     }

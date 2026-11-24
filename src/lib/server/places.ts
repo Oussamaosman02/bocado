@@ -1,4 +1,5 @@
 import { monidRun } from './monid';
+import { firstGood, tregCall, fromSerperPlace, toLiteReview } from './backfill';
 import { cached, hash, HOUR, DAY } from './store';
 import { chatJson } from './llm';
 import { modelFor } from './models';
@@ -141,12 +142,38 @@ async function mapsSearch(q: string, lat: number, lon: number, hl: string, openN
   void hl;
   const qp: Record<string, unknown> = { q, type: 'search', lat, lon, z: 15, hl: 'en' };
   if (openNow) qp.open_state = 'now';
-  return cached('search', hash(qp), 6 * HOUR, async () => {
-    const out = await monidRun<any>('litescrape', '/google/maps', { queryParams: qp }, { maxCost: 0.002, timeoutMs: 25_000 });
-    // An exact name ("Pulcinella da Stefano") makes Google jump straight to that place: place_results, no list.
-    const list = (out.local_results ?? []) as any[];
-    return list.length ? list : out.place_results ? [fromPlaceResult(out.place_results)] : [];
-  });
+  // An exact name ("Pulcinella da Stefano") makes Google jump straight to that place: place_results, no list.
+  const fromSerp = (out: any) => {
+    const list = (out?.local_results ?? []) as any[];
+    return list.length ? list : out?.place_results ? [fromPlaceResult(out.place_results)] : [];
+  };
+  const nonEmpty = (v: any[]) => v.length > 0;
+  return cached('search', hash(qp), 6 * HOUR, () =>
+    firstGood<any[]>(
+      'search',
+      [
+        { name: 'litescrape', ok: nonEmpty, run: async () => fromSerp(await monidRun<any>('litescrape', '/google/maps', { queryParams: qp }, { maxCost: 0.002, timeoutMs: 20_000, attempts: 1 })) },
+        // treg → Serper: ~1 s, $0.003
+        {
+          name: 'treg-serper',
+          ok: nonEmpty,
+          run: async () => ((await tregCall<any>('serper.google.serp.maps', { q, ll: `@${lat},${lon},15z`, hl: 'en' }, { timeoutMs: 15_000 })).places ?? []).map(fromSerperPlace),
+        },
+        // SerpApi through Monid: same shape as litescrape, $0.015
+        { name: 'serpapi', ok: nonEmpty, run: async () => fromSerp(await monidRun<any>('serpapi', '/google/maps', { queryParams: { ...qp, ll: `@${lat},${lon},15z`, lat: undefined, lon: undefined, z: undefined } }, { maxCost: 0.02, timeoutMs: 20_000, attempts: 1 })) },
+        // Apify through Monid: slowest, $0.003 per place
+        {
+          name: 'apify',
+          ok: nonEmpty,
+          run: async () => {
+            const out = await monidRun<any>('apify', '/damilo/google-maps-scraper', { body: { query: q, location: `${lat.toFixed(5)}, ${lon.toFixed(5)}`, language: 'en', max_results: 12 } }, { maxCost: 0.04, timeoutMs: 30_000, attempts: 1 });
+            return (Array.isArray(out) ? out : (out?.items ?? [])).map(fromSerperPlace);
+          },
+        },
+      ],
+      9_000,
+    ),
+  );
 }
 
 /** Country at a point: Nominatim reverse geocoding (cached per ~10 km cell), bounding boxes as fallback. */
@@ -274,7 +301,35 @@ const bigImg = (u: string) => u.replace(/=(s0|w\d+-h\d+[^=]*|n-k-no)$/, '=w1200'
 
 export async function placeDetails(placeId: string): Promise<PlaceDetails> {
   return cached('details2', placeId, 3 * DAY, async () => {
-    const o = await monidRun<any>('litescrape', '/google/maps-menu', { queryParams: { place_id: placeId, hl: 'en' } }, { maxCost: 0.002 });
+    const o = await firstGood<any>(
+      'details',
+      [
+        { name: 'litescrape', ok: (o) => !!o?.place?.title, run: () => monidRun<any>('litescrape', '/google/maps-menu', { queryParams: { place_id: placeId, hl: 'en' } }, { maxCost: 0.002, timeoutMs: 30_000, attempts: 1 }) },
+        // SerpApi place lookup through Monid ($0.015): photos, hours, price, rating summary — no menu photos.
+        {
+          name: 'serpapi',
+          ok: (o) => !!o?.place?.title,
+          run: async () => {
+            const r = await monidRun<any>('serpapi', '/google/maps', { queryParams: { place_id: placeId, hl: 'en' } }, { maxCost: 0.02, timeoutMs: 20_000, attempts: 1 });
+            const pr = r?.place_results;
+            return { place: pr ? { ...pr, hours: pr.hours ?? pr.operating_hours, images: pr.images ?? (pr.thumbnail ? [{ image: pr.thumbnail }] : []) } : null, menu: pr?.menu?.link ? { link: pr.menu.link } : {} };
+          },
+        },
+        // Serper through treg: basic card only (name, rating, hours, phone).
+        {
+          name: 'treg-serper',
+          ok: (o) => !!o?.place?.title,
+          run: async () => {
+            const r = await tregCall<any>('serper.google.serp.maps', { q: placeId, placeId, hl: 'en' }, { timeoutMs: 15_000 });
+            const x = r.places?.[0];
+            if (!x) return null;
+            const row = fromSerperPlace(x);
+            return { place: { ...row, hours: row.operating_hours, images: x.thumbnailUrl ? [{ image: x.thumbnailUrl }] : [] }, menu: {} };
+          },
+        },
+      ],
+      14_000,
+    );
     const pl = o.place ?? {};
     const menu = o.menu ?? {};
     return {
@@ -327,8 +382,35 @@ export async function placeReviews(placeId: string, opts: { sort?: 'newestFirst'
   const qp: Record<string, unknown> = { place_id: placeId, hl: 'en', sort_by: opts.sort ?? 'newestFirst', num: opts.query ? 20 : (opts.num ?? 50) };
   if (opts.query) qp.query = opts.query;
   return cached('reviews', hash(qp), 2 * DAY, async () => {
-    const o = await monidRun<any>('litescrape', '/google/reviews', { queryParams: qp }, { maxCost: 0.002 });
-    return (o.reviews ?? []).map(
+    const want = Number(qp.num);
+    // Backup sources can't filter by keyword: fetch the newest ones and filter here.
+    const kw = opts.query?.toLowerCase();
+    const keep = (rows: any[]) => (kw ? rows.filter((r) => String(r.snippet ?? '').toLowerCase().includes(kw)) : rows);
+    const nonEmpty = (v: any[]) => v.length > 0;
+    const rows = await firstGood<any[]>(
+      'reviews',
+      [
+        { name: 'litescrape', ok: kw ? undefined : nonEmpty, run: async () => (await monidRun<any>('litescrape', '/google/reviews', { queryParams: qp }, { maxCost: 0.002, timeoutMs: 20_000, attempts: 1 })).reviews ?? [] },
+        {
+          name: 'treg',
+          ok: nonEmpty,
+          run: async () => {
+            const r = await tregCall<any>('treg.google.maps.reviews', { place_id: placeId, limit: kw ? 50 : want, sort: opts.sort === 'qualityScore' ? '' : 'newest' }, { timeoutMs: 25_000 });
+            return keep((r.output?.reviews ?? r.reviews ?? []).map(toLiteReview));
+          },
+        },
+        {
+          name: 'apify',
+          ok: nonEmpty,
+          run: async () => {
+            const out = await monidRun<any>('apify', '/compass/google-maps-reviews-scraper', { body: { placeIds: [placeId], maxReviews: kw ? 50 : want, reviewsSort: opts.sort === 'ratingLow' ? 'lowestRanking' : opts.sort === 'qualityScore' ? 'mostRelevant' : 'newest', language: 'en', personalData: false } }, { maxCost: 0.02, timeoutMs: 35_000, attempts: 1 });
+            return keep((Array.isArray(out) ? out : (out?.items ?? [])).map(toLiteReview));
+          },
+        },
+      ],
+      kw ? 15_000 : 11_000,
+    );
+    return rows.map(
       (r: any): Review => ({
         rating: r.rating,
         date: r.iso_date ?? r.date,
