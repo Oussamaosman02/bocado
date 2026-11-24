@@ -93,7 +93,23 @@ let key: string = store.get('key', '');
 let loc: Loc | null = store.get('loc', null);
 let saved: Record<string, Place> = store.get('saved', {});
 let analyses: Record<string, Analysis> = store.get('analyses', {});
-let chatHistory: Turn[] = store.get('chat', []);
+/* Conversations live on this phone: [{id, title, turns, archived…}]; the old single chat becomes the first one. */
+type Conv = { id: string; title: string; created: number; updated: number; archived?: boolean; titled?: boolean; turns: Turn[] };
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+let convs: Conv[] = store.get<Conv[]>('chats', []);
+{
+  const legacy = store.get<Turn[]>('chat', []);
+  if (!convs.length && legacy.length) {
+    convs = [{ id: newId(), title: legacy.find((t) => t.role === 'user')?.content.slice(0, 48) ?? 'Chat', created: Date.now(), updated: Date.now(), turns: legacy }];
+    store.set('chats', convs);
+    store.set('chatId', convs[0].id);
+    // drop the old copy only once the new one is really stored (quota/private mode must not lose the chat)
+    try { if (localStorage.getItem('bocado:chats')) localStorage.removeItem('bocado:chat'); } catch { /* ignore */ }
+  }
+}
+let convId: string = store.get('chatId', convs.find((c) => !c.archived)?.id ?? '');
+if (convId && !convs.some((c) => c.id === convId)) convId = '';
+let chatHistory: Turn[] = convs.find((c) => c.id === convId)?.turns ?? [];
 let fx: Record<string, number> = store.get('fx', {});
 let filters: Filters = { ...DEFAULT_FILTERS, ...store.get<Partial<Filters>>('filters', {}) };
 filters.mix = { ...DEFAULT_FILTERS.mix, ...filters.mix };
@@ -1269,16 +1285,159 @@ const chatPlaces = new Map<string, Place>(store.get<[string, Place][]>('chatPlac
 function renderChat() {
   const c = $('chat');
   c.querySelectorAll('.msg').forEach((m) => m.remove());
+  chatHistory = convs.find((x) => x.id === convId)?.turns ?? [];
   (c.querySelector('.hello') as HTMLElement).hidden = chatHistory.length > 0;
+  paintChatTop();
   for (const t of chatHistory) {
     if (t.role === 'user') bubble('user', filesHtml(t.files) + linkify(esc(t.content)));
     else bubble('bot', (t.extras ?? '') + md(t.content));
   }
 
 }
+/* ------------------------------------------------------------ conversations */
+const busyConvs = new Set<string>();
+function saveConvs() {
+  convs.sort((a, b) => b.updated - a.updated);
+  if (convs.length > 80) convs = convs.slice(0, 80);
+  store.set('chats', convs);
+  store.set('chatId', convId);
+}
+/** The open conversation, created on the first question (titled from it). */
+function ensureConv(firstText: string) {
+  let c = convs.find((x) => x.id === convId);
+  if (!c) {
+    c = { id: newId(), title: '', created: Date.now(), updated: Date.now(), turns: [] };
+    convs.unshift(c);
+    convId = c.id;
+  }
+  if (!c.titled && !c.turns.length) c.title = firstText.replace(/\s+/g, ' ').trim().slice(0, 48) || 'Photo question';
+  if (c.archived) c.archived = false; // writing in an archived chat brings it back
+  return c;
+}
+function paintChatTop() {
+  const c = convs.find((x) => x.id === convId);
+  $('chatTitle').textContent = c?.title || 'New chat';
+  const n = convs.filter((x) => !x.archived).length;
+  $('chatsCount').textContent = n ? String(n) : '';
+  $('chatTop').hidden = !convs.length && !chatHistory.length;
+}
+function openConv(id: string) {
+  convId = id;
+  store.set('chatId', convId);
+  renderChat();
+  const c = convs.find((x) => x.id === id);
+  if (c && busyConvs.has(id)) {
+    const b = bubble('step', '<span class="spinner"></span> Still answering here… it will appear when ready.');
+    b.classList.add('busy-note');
+  }
+}
+function newChat() {
+  convId = '';
+  store.set('chatId', '');
+  renderChat();
+  ($('askInput') as HTMLTextAreaElement).focus();
+}
+const ago = (t: number) => {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return 'now';
+  if (m < 60) return `${m} min`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} h`;
+  const d = Math.round(h / 24);
+  return d < 7 ? `${d} d` : new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+};
+let convQuery = '';
+let confirmDel = '';
+let renaming = '';
+function convRow(c: Conv) {
+  const last = [...c.turns].reverse().find((t) => t.role === 'assistant')?.content ?? '';
+  const preview = last.replace(/[*_#>`\[\]]|\(https?:[^)]*\)/g, '').replace(/\s+/g, ' ').slice(0, 90);
+  const cur = c.id === convId;
+  if (confirmDel === c.id)
+    return `<li class="conv confirm" data-id="${c.id}"><span>Delete “${esc(c.title || 'New chat')}”? This can't be undone.</span><span class="conv-act"><button type="button" data-a="del-yes" class="danger">Delete</button><button type="button" data-a="del-no">Keep</button></span></li>`;
+  return `<li class="conv${cur ? ' current' : ''}" data-id="${c.id}">
+    <button type="button" class="conv-open" data-a="open">
+      ${renaming === c.id ? `<input class="conv-rename" value="${esc(c.title)}" maxlength="60" aria-label="Chat name">` : `<b>${esc(c.title || 'New chat')}</b>`}
+      <span class="small">${busyConvs.has(c.id) ? '<span class="spinner"></span> answering · ' : ''}${ago(c.updated)} · ${((n) => `${n} question${n === 1 ? '' : 's'}`)(c.turns.filter((t) => t.role === 'user').length)}${preview ? ` · ${esc(preview)}` : ''}</span>
+    </button>
+    <span class="conv-act">
+      <button type="button" data-a="rename" aria-label="Rename">${ICON_EDIT}</button>
+      <button type="button" data-a="${c.archived ? 'unarchive' : 'archive'}" aria-label="${c.archived ? 'Restore' : 'Archive'}">${c.archived ? ICON_UNARCHIVE : ICON_ARCHIVE}</button>
+      <button type="button" data-a="del" aria-label="Delete">${ICON_TRASH}</button>
+    </span>
+  </li>`;
+}
+const ICON_EDIT = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+const ICON_ARCHIVE = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></svg>';
+const ICON_UNARCHIVE = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M12 17v-6M9.5 13.5 12 11l2.5 2.5"/></svg>';
+const ICON_TRASH = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>';
+function paintConvs() {
+  const q = convQuery.toLowerCase();
+  const match = (c: Conv) => !q || c.title.toLowerCase().includes(q) || c.turns.some((t) => t.content.toLowerCase().includes(q));
+  const act = convs.filter((c) => !c.archived && match(c));
+  const arch = convs.filter((c) => c.archived && match(c));
+  $('convList').innerHTML = act.length ? act.map(convRow).join('') : `<li class="conv-empty">${q ? 'No chats match.' : 'No chats yet. Ask something to start one.'}</li>`;
+  $('convArchived').hidden = !arch.length;
+  $('convArchCount').textContent = String(arch.length);
+  $('convArchList').innerHTML = arch.map(convRow).join('');
+  const inp = document.querySelector<HTMLInputElement>('.conv-rename');
+  if (inp) {
+    inp.focus();
+    inp.select();
+    const done = (keep: boolean) => {
+      const c = convs.find((x) => x.id === renaming);
+      if (keep && c && inp.value.trim()) { c.title = inp.value.trim().slice(0, 60); c.titled = true; store.set('chats', convs); }
+      renaming = '';
+      paintConvs();
+      paintChatTop();
+    };
+    inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); done(true); } if (e.key === 'Escape') { e.preventDefault(); done(false); } };
+    inp.onblur = () => renaming && done(true);
+    inp.onclick = (e) => e.stopPropagation();
+  }
+}
+function setupConvs() {
+  $('chatsBtn').onclick = () => { convQuery = ''; ($('convSearch') as HTMLInputElement).value = ''; confirmDel = ''; renaming = ''; paintConvs(); openDialog('chatsDlg'); };
+  $('newChatBtn').onclick = newChat;
+  $('convNew').onclick = () => { closeDialog('chatsDlg'); newChat(); };
+  ($('convSearch') as HTMLInputElement).oninput = (e) => { convQuery = (e.target as HTMLInputElement).value; paintConvs(); };
+  $('chatsDlg').addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-a]');
+    const li = b?.closest<HTMLElement>('.conv');
+    if (!b || !li) return;
+    const id = li.dataset.id!;
+    const c = convs.find((x) => x.id === id);
+    if (!c) return;
+    switch (b.dataset.a) {
+      case 'open':
+        if (renaming === id) return;
+        closeDialog('chatsDlg');
+        openConv(id);
+        return;
+      case 'rename': renaming = id; confirmDel = ''; break;
+      case 'archive':
+        c.archived = true;
+        if (convId === id) { convId = ''; renderChat(); }
+        break;
+      case 'unarchive': c.archived = false; break;
+      case 'del': confirmDel = id; renaming = ''; break;
+      case 'del-no': confirmDel = ''; break;
+      case 'del-yes':
+        convs = convs.filter((x) => x.id !== id);
+        confirmDel = '';
+        if (convId === id) { convId = ''; renderChat(); }
+        break;
+    }
+    store.set('chats', convs);
+    store.set('chatId', convId);
+    paintConvs();
+    paintChatTop();
+  });
+}
+
 function placesStrip(ps: Place[]) {
   ps.forEach((p) => chatPlaces.set(p.id, p));
-  store.set('chatPlaces', [...chatPlaces].slice(-60));
+  store.set('chatPlaces', [...chatPlaces].slice(-250));
   return `<div class="minicards">${ps.slice(0, 8).map((p) => `<button data-id="${esc(p.id)}">${p.thumbnail ? `<img src="${esc(p.thumbnail)}" alt="" loading="lazy">` : ''}<b>${esc(p.name)}</b><div class="small">★ ${p.rating ?? '–'} (${p.reviews}) · ${distLabel(distOf(p))}</div></button>`).join('')}</div>`;
 }
 const linkify = (html: string) => html.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
@@ -1411,6 +1570,11 @@ async function ask(text: string) {
   }
   pending = [];
   paintPending();
+  const conv = ensureConv(text);
+  const turns = conv.turns;
+  chatHistory = turns;
+  busyConvs.add(conv.id);
+  saveConvs();
   chatHistory.push({ role: 'user', content: text, files: files.map(({ kind, name, thumb }) => ({ kind, name, thumb })) });
   renderChat();
   const work = workCard();
@@ -1438,7 +1602,7 @@ async function ask(text: string) {
       signal: ctrl.signal,
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-app-key': key },
-      body: JSON.stringify({ history: chatHistory.map(({ role, content, ctx }) => ({ role, content, ctx })), attachments: files.map(({ kind, name, data }) => ({ kind, name, data })), lat: loc.lat, lon: loc.lon, city: loc.label, cc: loc.cc, prefs }),
+      body: JSON.stringify({ history: turns.map(({ role, content, ctx }) => ({ role, content, ctx })), attachments: files.map(({ kind, name, data }) => ({ kind, name, data })), lat: loc.lat, lon: loc.lon, city: loc.label, cc: loc.cc, prefs }),
     });
     if (r.status === 413) throw new Error('Those files are too big: try fewer photos or a smaller PDF.');
     if (!r.ok || !r.body) throw new Error((await r.json().catch(() => ({}))).error ?? `Request failed (${r.status})`);
@@ -1482,18 +1646,21 @@ async function ask(text: string) {
         else if (e.t === 'error') throw new Error(e.text);
       }
     }
-    chatHistory.push({ role: 'assistant', content: answer || '(no answer)', ctx, extras });
+    turns.push({ role: 'assistant', content: answer || '(no answer)', ctx, extras });
   } catch (err: any) {
     const msg = err?.name === 'AbortError' ? 'This is taking too long: the data source seems stuck. Please ask again in a moment.' : err.message;
-    chatHistory.push({ role: 'assistant', content: liveText ? `${liveText}\n\n⚠️ ${msg}` : `⚠️ ${msg}`, extras });
+    turns.push({ role: 'assistant', content: liveText ? `${liveText}\n\n⚠️ ${msg}` : `⚠️ ${msg}`, extras });
   }
   clearInterval(tick);
   work.stop();
-  chatHistory = chatHistory.slice(-30);
-  store.set('chat', chatHistory);
+  if (turns.length > 40) turns.splice(0, turns.length - 40);
+  conv.updated = Date.now();
+  busyConvs.delete(conv.id);
+  saveConvs();
   step.remove();
   live?.remove();
-  renderChat();
+  if (convId === conv.id) renderChat(); // the user may have switched to another chat meanwhile
+  else paintChatTop();
 }
 
 /* =================================================================== wire */
@@ -1589,6 +1756,7 @@ askInput.oninput = () => {
 // Boot: no popups. The inline gate asks for whatever is missing.
 setupFilters();
 setupSort();
+setupConvs();
 $('vClose').onclick = () => closeDialog('viewer');
 if (loc) setLoc(loc);
 if (lastQuery) ($('q') as HTMLInputElement).value = lastQuery;

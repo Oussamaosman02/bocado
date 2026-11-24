@@ -792,3 +792,34 @@ dialog.viewer::backdrop { background: #000; }
 .ld-found { display: grid; gap: 6px; padding-top: 4px; border-top: 1px solid var(--line); animation: ld-in .35s ease both; }
 .ld-found .minicards { margin: 0; }
 .ld-found[hidden], .ld-steps[hidden] { display: none; }
+
+/* ------------------------------------------------------------ conversations */
+.chat-top { position: sticky; top: calc(var(--header, 64px) + 4px); z-index: 20; display: flex; align-items: center; gap: 8px; padding: 6px 0 10px; background: linear-gradient(var(--bg) 70%, transparent); }
+.chat-top[hidden] { display: none; }
+.chat-top .chip { flex: none; display: inline-flex; align-items: center; gap: 6px; background: var(--surface); }
+.chat-top .chip .ic { width: 16px; height: 16px; }
+.chat-top .chip i { font-style: normal; font-size: 11.5px; min-width: 18px; height: 18px; line-height: 18px; text-align: center; border-radius: 9px; background: var(--ink); color: var(--bg); padding: 0 5px; }
+.chat-top .chip i:empty { display: none; }
+.chat-title { flex: 1; min-width: 0; text-align: center; font-family: var(--serif); font-size: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chats-sheet { gap: 12px; }
+.conv-search { width: 100%; height: 44px; border-radius: 14px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); padding: 0 14px; font-size: 16px; }
+.conv-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.conv { display: flex; align-items: center; gap: 4px; border-radius: 14px; min-width: 0; }
+.conv.current { background: color-mix(in srgb, var(--brand) 10%, transparent); }
+.conv-open { flex: 1; min-width: 0; text-align: left; display: grid; gap: 2px; padding: 10px 10px; background: none; border: 0; color: var(--ink); }
+.conv-open b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-open .small { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.conv-open .spinner { width: 11px; height: 11px; border-width: 1.5px; }
+.conv-rename { width: 100%; height: 34px; border-radius: 10px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); padding: 0 10px; font-size: 16px; }
+.conv-act { display: flex; gap: 2px; flex: none; }
+.conv-act button { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; background: none; border: 0; color: var(--muted); }
+.conv-act button:hover { background: var(--surface-2, var(--line)); color: var(--ink); }
+.conv-act .ic { width: 17px; height: 17px; }
+.conv.confirm { padding: 10px; gap: 10px; flex-wrap: wrap; background: color-mix(in srgb, var(--bad, #c0392b) 10%, transparent); }
+.conv.confirm > span:first-child { flex: 1 1 180px; font-size: 14px; }
+.conv.confirm .conv-act button { width: auto; height: 34px; border-radius: 17px; padding: 0 14px; font-weight: 600; color: var(--ink); border: 1px solid var(--line); }
+.conv.confirm .conv-act .danger { background: var(--bad, #c0392b); color: #fff; border-color: transparent; }
+.conv-empty { padding: 18px 10px; color: var(--muted); text-align: center; }
+.conv-archived summary { cursor: pointer; padding: 8px 10px; color: var(--muted); font-weight: 600; font-size: 14px; }
+.conv-archived[hidden] { display: none; }
+.msg.busy-note { color: var(--muted); }
