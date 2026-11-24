@@ -1,0 +1,297 @@
+---
+export const prerender = true;
+import '../styles/app.css';
+
+const I = {
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  map: '<path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2Z"/><path d="M9 4v14M15 6v14"/>',
+  spark: '<path d="M12 3l1.8 4.6L18 9l-4.2 1.4L12 15l-1.8-4.6L6 9l4.2-1.4z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/>',
+  heart: '<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10Z"/>',
+  sliders: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>',
+  pin: '<path d="M12 21s-7-6.1-7-11.5a7 7 0 0 1 14 0C19 14.9 12 21 12 21Z"/><circle cx="12" cy="9.5" r="2.5"/>',
+  locate: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="7"/>',
+  swap: '<path d="M7 4v16M7 20l-3-3M7 20l3-3M17 20V4M17 4l-3 3M17 4l3 3"/>',
+};
+const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${I[k]}</svg>`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <title>Bocado</title>
+    <meta name="description" content="Find genuinely good food abroad: real menu prices in your currency, diet checks and fake-review detection." />
+    <meta name="theme-color" content="#f6f5f2" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0d0d0c" media="(prefers-color-scheme: dark)" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+  </head>
+  <body>
+    <header class="top">
+      <button class="loc" id="locBtn" aria-label="Change location">
+        <Fragment set:html={icon('pin', 'accent')} />
+        <span class="loc-text"><small>Near</small><b id="locLabel">Set location</b></span>
+      </button>
+      <button class="pill" id="fxBtn" aria-label="Currency converter"><span id="fxLabel">฿ ⇄ €</span></button>
+      <button class="round" id="prefsBtn" aria-label="Preferences"><Fragment set:html={icon('gear')} /></button>
+    </header>
+
+    <main>
+      <!-- EXPLORE -->
+      <section id="view-explore" class="view">
+        <div class="sticky-tools">
+          <form id="searchForm" class="searchbar" role="search">
+            <Fragment set:html={icon('search', 'muted')} />
+            <input id="q" type="search" placeholder="Search food, dish or place" autocomplete="off" enterkeyhint="search" />
+            <button type="submit" class="go" aria-label="Search">→</button>
+          </form>
+          <div class="chips" id="filterChips"></div>
+        </div>
+
+        <div id="gate" class="callout" hidden></div>
+        <div id="status" class="status" hidden></div>
+
+        <div class="quick" id="quick">
+          <p class="eyebrow">Try</p>
+          <div class="quick-grid">
+            <button data-q="breakfast with chocolate"><span>🍫</span>Chocolate breakfast</button>
+            <button data-q="specialty coffee"><span>☕</span>Specialty coffee</button>
+            <button data-q="local street food"><span>🥢</span>Local street food</button>
+            <button data-q="noodle soup"><span>🍜</span>Noodle soup</button>
+            <button data-q="dinner restaurant"><span>🍽️</span>Dinner</button>
+            <button data-q="dessert"><span>🍨</span>Dessert</button>
+          </div>
+          <p class="hint">Searches Google Maps in English, the local language and Chinese, ranks by rating × number of reviews, and lets AI read real menus for prices in your money.</p>
+        </div>
+
+        <div id="bulk" class="bulk" hidden>
+          <span id="resultCount"></span>
+          <button id="checkTop" class="link-btn"><Fragment set:html={icon('spark')} /> AI-check top 10</button>
+        </div>
+        <ul id="results" class="list"></ul>
+      </section>
+
+      <!-- MAP -->
+      <section id="view-map" class="view map-view" hidden>
+        <div id="map"></div>
+        <div class="map-top">
+          <div class="chips" id="mapChips"></div>
+        </div>
+        <button id="searchArea" class="float-btn" hidden><Fragment set:html={icon('search')} /> Search this area</button>
+        <button id="recenter" class="round float-round" aria-label="My location"><Fragment set:html={icon('locate')} /></button>
+        <div id="mapCard" class="map-card" hidden></div>
+      </section>
+
+      <!-- ASK -->
+      <section id="view-ask" class="view" hidden>
+        <div id="chat" class="chat">
+          <div class="hello">
+            <p class="big">Ask the food scout</p>
+            <p class="hint">It searches, sends specialist agents to read menus and reviews, checks Xiaohongshu and Reddit, and makes guides, slide decks and infographics you can save as PDF.</p>
+            <div class="suggest" id="askQuick">
+              <button>Best pork-free breakfast with chocolate near me, under €8 each</button>
+              <button>Plan tomorrow's food day around here as a printable guide with photos</button>
+              <button>Make a budget infographic for a local street-food day</button>
+              <button>Any food scams or tourist traps to avoid around here?</button>
+            </div>
+          </div>
+        </div>
+        <form id="askForm" class="askbar">
+          <div id="askFiles" class="askfiles" hidden></div>
+          <button type="button" class="attach" id="askAttach" aria-label="Attach photos or a PDF"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/></svg></button>
+          <input type="file" id="askFile" accept="image/*,application/pdf" multiple hidden />
+          <textarea id="askInput" rows="1" placeholder="Ask or paste a link…" enterkeyhint="send"></textarea>
+          <button class="send" type="submit" aria-label="Send">↑</button>
+        </form>
+      </section>
+
+      <!-- SAVED -->
+      <section id="view-saved" class="view" hidden>
+        <h2 class="view-title">Saved places</h2>
+        <ul id="savedList" class="list"></ul>
+        <p id="savedEmpty" class="hint center">Tap ♡ on a place to keep it here. Works offline.</p>
+      </section>
+    </main>
+
+    <nav class="tabbar" aria-label="Sections">
+      <button data-view="explore" aria-current="page"><Fragment set:html={icon('list')} /><span>Explore</span></button>
+      <button data-view="map"><Fragment set:html={icon('map')} /><span>Map</span></button>
+      <button data-view="ask"><Fragment set:html={icon('spark')} /><span>Ask AI</span></button>
+      <button data-view="saved"><Fragment set:html={icon('heart')} /><span>Saved</span><i id="savedCount"></i></button>
+    </nav>
+
+    <!-- PLACE PROFILE -->
+    <dialog id="placeDlg" class="full">
+      <div id="placeBody" class="place"></div>
+    </dialog>
+
+    <!-- FILTERS -->
+    <dialog id="filtersDlg" class="sheet-dlg">
+      <form method="dialog" class="sheet filters" id="filtersForm">
+        <div class="sheet-head"><h2>Filters</h2><button type="button" class="link-btn" id="fReset">Reset</button></div>
+
+        <section>
+          <h3>How far will you go?</h3>
+          <div class="seg" data-name="distMode">
+            <button type="button" data-v="any">Anywhere</button>
+            <button type="button" data-v="walk">🚶 Walk</button>
+            <button type="button" data-v="km">📏 Radius</button>
+          </div>
+          <div class="dial" id="walkRow"><output id="fWalkOut"></output><input type="range" id="fWalk" min="3" max="45" step="1" /><div class="ticks"><span>3 min</span><span>15</span><span>30</span><span>45 min</span></div></div>
+          <div class="dial" id="kmRow"><output id="fKmOut"></output><input type="range" id="fKm" min="100" max="8000" step="100" /><div class="ticks"><span>100 m</span><span>2 km</span><span>4 km</span><span>8 km</span></div></div>
+        </section>
+
+        <section>
+          <h3>Rating</h3>
+          <div class="seg" data-name="rating">
+            <button type="button" data-v="0">Any</button>
+            <button type="button" data-v="4">4.0+</button>
+            <button type="button" data-v="4.3">4.3+</button>
+            <button type="button" data-v="4.5">4.5+</button>
+            <button type="button" data-v="4.7">4.7+</button>
+          </div>
+        </section>
+
+        <section>
+          <h3>When</h3>
+          <div class="seg wrap" data-name="open">
+            <button type="button" data-v="any">Any time</button>
+            <button type="button" data-v="now">Open now</button>
+            <button type="button" data-v="early">☀️ Breakfast</button>
+            <button type="button" data-v="late">🌙 Late night</button>
+            <button type="button" data-v="at">🕒 Pick a time</button>
+          </div>
+          <div class="row2" id="openAtRow"><label>Day<select id="fOpenDay"></select></label><label>Time<input id="fOpenTime" type="time" step="900" /></label></div>
+        </section>
+
+        <section>
+          <h3>Good to know</h3>
+          <div class="toggles">
+            <label class="toggle"><input type="checkbox" id="fLocal" /><span><i>🧭</i><b>Locals' picks</b><small>Found in Thai/Vietnamese or Chinese searches</small></span></label>
+            <label class="toggle"><input type="checkbox" id="fGems" /><span><i>💎</i><b>Hidden gems</b><small>4.6★+ but not famous yet</small></span></label>
+            <label class="toggle"><input type="checkbox" id="fChains" /><span><i>🚫</i><b>No chains</b><small>Skip Starbucks, KFC, 7-Eleven…</small></span></label>
+            <label class="toggle"><input type="checkbox" id="fDiet" checked /><span><i>🥗</i><b>Fits my diet</b><small>Hide places the AI ruled out</small></span></label>
+          </div>
+        </section>
+
+        <section id="cuisineSec">
+          <h3>Cuisine</h3>
+          <div class="cuisines" id="fCuisines"></div>
+        </section>
+
+        <details class="finetune">
+          <summary><span>Fine-tune</span><small>reviews, budget</small></summary>
+          <section>
+            <h3>Number of reviews</h3>
+            <div class="seg wrap" data-name="reviews">
+              <button type="button" data-v="0">Any</button>
+              <button type="button" data-v="50">50+</button>
+              <button type="button" data-v="200">200+</button>
+              <button type="button" data-v="1000">1000+</button>
+              <button type="button" data-v="custom">Custom</button>
+            </div>
+            <div class="row2" id="revRow">
+              <label>At least<input id="fMinRev" type="number" inputmode="numeric" min="0" step="10" placeholder="0" /></label>
+              <label>At most<input id="fMaxRev" type="number" inputmode="numeric" min="0" step="10" placeholder="no limit" /></label>
+            </div>
+          </section>
+          <section>
+            <h3>Budget per person</h3>
+            <div class="seg wrap" data-name="price" id="priceSeg"></div>
+            <div class="row2" id="priceRow"><label>Up to<input id="fMaxPrice" type="number" inputmode="decimal" min="0" step="1" placeholder="any" /></label><span class="unit" id="fMaxPriceCur">EUR</span></div>
+          </section>
+        </details>
+
+        <div class="sheet-foot">
+          <button value="apply" class="primary wide" id="fApply">Show places</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="sortDlg" class="sheet-dlg">
+      <form method="dialog" class="sheet filters sorter" id="sortForm">
+        <div class="sheet-head"><h2>Sort</h2><button type="button" class="link-btn" id="sReset">Reset</button></div>
+        <section>
+          <h3>Sort by</h3>
+          <div class="sort-list" id="sKeys"></div>
+        </section>
+        <section id="mixSec">
+          <h3>What matters to you?</h3>
+          <p class="hint">Drag each one. The list re-ranks as you go.</p>
+          <div class="mix" id="sMix"></div>
+        </section>
+        <section id="thenSec">
+          <h3>When it's a tie, then by</h3>
+          <div class="seg wrap" id="sThen"></div>
+        </section>
+        <div class="preview" id="sPreview"></div>
+        <div class="sheet-foot"><button value="apply" class="primary wide" id="sApply">Sort</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="viewer" class="viewer" aria-label="Photo viewer">
+      <div class="viewer-top"><span id="vCount"></span><button type="button" class="round" id="vClose" aria-label="Close">✕</button></div>
+      <div class="viewer-track" id="vTrack"></div>
+    </dialog>
+
+    <!-- PREFERENCES -->
+    <dialog id="prefsDlg" class="sheet-dlg">
+      <form method="dialog" class="sheet">
+        <div class="sheet-head"><h2>You</h2><button value="cancel" class="x" aria-label="Close">✕</button></div>
+        <section>
+          <h3>Never / always</h3>
+          <div class="checks" id="dietChecks"></div>
+        </section>
+        <label>Anything else the AI should know
+          <textarea id="pNotes" rows="2" placeholder="e.g. love specialty coffee, not too spicy, prefer places locals go"></textarea>
+        </label>
+        <div class="row2">
+          <label>Home currency <input id="pHome" maxlength="3" value="EUR" autocapitalize="characters" /></label>
+          <label>People <input id="pParty" type="number" min="1" max="20" value="2" /></label>
+        </div>
+        <label class="switch"><input type="checkbox" id="pChinese" checked /> <span>Include Chinese travellers (Xiaohongshu) in AI checks</span></label>
+        <label>Access code <input id="pKey" type="password" autocomplete="current-password" placeholder="from the owner" /></label>
+        <div class="sheet-foot"><button value="save" class="primary wide" id="prefsSave">Save</button></div>
+      </form>
+    </dialog>
+
+    <!-- LOCATION -->
+    <dialog id="locDlg" class="sheet-dlg">
+      <form method="dialog" class="sheet">
+        <div class="sheet-head"><h2>Where are you?</h2><button value="cancel" class="x" aria-label="Close">✕</button></div>
+        <button type="button" class="primary wide" id="gpsBtn"><Fragment set:html={icon('locate')} /> Use my current location</button>
+        <div class="searchbar small">
+          <Fragment set:html={icon('search', 'muted')} />
+          <input id="locQ" placeholder="Search a neighbourhood or city" />
+        </div>
+        <ul id="locResults" class="picks"></ul>
+      </form>
+    </dialog>
+
+    <!-- CONVERTER -->
+    <dialog id="fxDlg" class="sheet-dlg">
+      <form method="dialog" class="sheet">
+        <div class="sheet-head"><h2>Converter</h2><button value="cancel" class="x" aria-label="Close">✕</button></div>
+        <div class="fx">
+          <label><span id="fxA">THB</span><input id="fxAmtA" inputmode="decimal" value="100" /></label>
+          <button type="button" id="fxSwap" class="round" aria-label="Swap currencies"><Fragment set:html={icon('swap')} /></button>
+          <label><span id="fxB">EUR</span><input id="fxAmtB" inputmode="decimal" /></label>
+        </div>
+        <div id="fxTable" class="fxtable"></div>
+        <p class="hint" id="fxUpdated"></p>
+      </form>
+    </dialog>
+
+    <script>
+      import '../scripts/app.ts';
+    </script>
+  </body>
+</html>

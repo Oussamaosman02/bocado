@@ -1,0 +1,155 @@
+---
+import { loadDoc } from '../../lib/server/docs';
+import { md, esc } from '../../lib/md';
+
+const doc = await loadDoc(Astro.params.id ?? '');
+if (!doc) return new Response('Document not found', { status: 404 });
+const slides = doc.kind === 'slides';
+const img = (u?: string) => u ?? '';
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{doc.title}</title>
+    <meta name="description" content={doc.subtitle ?? 'A Bocado food guide'} />
+    <meta property="og:title" content={doc.title} />
+    {doc.cover && <meta property="og:image" content={doc.cover} />}
+    <link rel="icon" href="/icon.svg" />
+    <style is:global>
+      :root {
+        --bg: #fbf7f1; --ink: #1d1a16; --muted: #6d655b; --card: #fff; --line: #e9e1d6; --accent: #d9480f; --accent-ink: #fff;
+        color-scheme: light dark;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root { --bg: #15130f; --ink: #f3ede4; --muted: #a59a8c; --card: #1f1c17; --line: #332e27; --accent: #ff7a3d; --accent-ink: #1d1a16; }
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+      a { color: var(--accent); }
+      img { max-width: 100%; border-radius: 14px; display: block; }
+      .bar { position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; justify-content: flex-end; padding: 10px 16px; background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(8px); }
+      .bar button, .bar a { font: inherit; font-size: 14px; padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; text-decoration: none; }
+      .bar .primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+      .brand { margin-right: auto; font-weight: 700; align-self: center; }
+      /* guide */
+      .guide { max-width: 760px; margin: 0 auto; padding: 8px 16px 64px; }
+      .guide header h1 { font-size: clamp(28px, 6vw, 44px); line-height: 1.1; margin: 16px 0 8px; letter-spacing: -0.02em; }
+      .guide header p { color: var(--muted); margin: 0 0 20px; font-size: 18px; }
+      .guide section { margin: 36px 0; break-inside: avoid-page; }
+      .guide h2 { font-size: 24px; margin: 0 0 10px; letter-spacing: -0.01em; }
+      figure { margin: 14px 0; }
+      figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
+      .places { display: grid; gap: 10px; margin-top: 14px; }
+      .pl { border: 1px solid var(--line); background: var(--card); border-radius: 14px; padding: 12px 14px; }
+      .pl b { display: block; }
+      .pl .meta { color: var(--muted); font-size: 14px; }
+      /* slides */
+      .deck { height: calc(100dvh - 56px); overflow-y: auto; scroll-snap-type: y mandatory; }
+      .slide { min-height: calc(100dvh - 56px); scroll-snap-align: start; display: grid; align-content: center; gap: 18px; padding: 32px max(16px, 6vw); border-bottom: 1px solid var(--line); }
+      .slide h1 { font-size: clamp(34px, 7vw, 64px); line-height: 1.05; margin: 0; letter-spacing: -0.03em; }
+      .slide h2 { font-size: clamp(26px, 5vw, 44px); margin: 0; letter-spacing: -0.02em; }
+      .slide .body { font-size: clamp(17px, 2.4vw, 24px); }
+      .slide.has-img { grid-template-columns: 1fr; }
+      @media (min-width: 900px) { .slide.has-img { grid-template-columns: 1.1fr 1fr; align-items: center; } }
+      .slide img { max-height: 60vh; object-fit: cover; width: 100%; }
+      .num { color: var(--muted); font-size: 13px; }
+      @media print {
+        .bar { display: none; }
+        body { background: #fff; color: #000; }
+        .deck { height: auto; overflow: visible; }
+        .slide { min-height: auto; height: 100vh; page-break-after: always; border: 0; }
+        @page { margin: 12mm; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="bar">
+      <span class="brand">🍜 Bocado</span>
+      <button id="share">Share</button>
+      <button class="primary" onclick="window.print()">Save as PDF</button>
+    </div>
+
+    {
+      slides ? (
+        <main class="deck">
+          <section class="slide has-img" style={doc.cover ? '' : 'grid-template-columns:1fr'}>
+            <div>
+              <h1>{doc.title}</h1>
+              {doc.subtitle && <p class="body">{doc.subtitle}</p>}
+            </div>
+            {doc.cover && <img src={img(doc.cover)} alt="" />}
+          </section>
+          {doc.sections.map((s, i) => (
+            <section class={`slide ${s.image ? 'has-img' : ''}`}>
+              <div>
+                <div class="num">{i + 1} / {doc.sections.length}</div>
+                <h2>{s.heading}</h2>
+                <div class="body" set:html={md(s.body)} />
+                {s.places?.length ? (
+                  <div class="places">
+                    {s.places.map((p) => (
+                      <div class="pl">
+                        <b>{p.mapsUrl ? <a href={p.mapsUrl} target="_blank" rel="noopener">{p.name}</a> : p.name}</b>
+                        <span class="meta">{[p.price, p.note].filter(Boolean).join(' · ')}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              {s.image && <figure><img src={img(s.image)} alt={s.imageCaption ?? ''} loading="lazy" />{s.imageCaption && <figcaption>{s.imageCaption}</figcaption>}</figure>}
+            </section>
+          ))}
+        </main>
+      ) : (
+        <main class="guide">
+          <header>
+            <h1>{doc.title}</h1>
+            {doc.subtitle && <p>{doc.subtitle}</p>}
+            {doc.cover && <img src={img(doc.cover)} alt="" />}
+          </header>
+          {doc.sections.map((s) => (
+            <section>
+              <h2>{s.heading}</h2>
+              {s.image && <figure><img src={img(s.image)} alt={s.imageCaption ?? ''} loading="lazy" />{s.imageCaption && <figcaption>{s.imageCaption}</figcaption>}</figure>}
+              <div set:html={md(s.body)} />
+              {s.places?.length ? (
+                <div class="places">
+                  {s.places.map((p) => (
+                    <div class="pl">
+                      <b>{p.mapsUrl ? <a href={p.mapsUrl} target="_blank" rel="noopener">{p.name}</a> : p.name}</b>
+                      <span class="meta">{[p.price, p.note].filter(Boolean).join(' · ')}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </section>
+          ))}
+          <p class="num">Made with Bocado · {esc(new Date(doc.createdAt).toLocaleDateString('en-GB'))}</p>
+        </main>
+      )
+    }
+    <script>
+      document.getElementById('share')?.addEventListener('click', async () => {
+        const data = { title: document.title, url: location.href };
+        if (navigator.share) await navigator.share(data).catch(() => {});
+        else {
+          await navigator.clipboard.writeText(location.href);
+          (document.getElementById('share') as HTMLButtonElement).textContent = 'Link copied';
+        }
+      });
+      // Arrow keys move between slides.
+      const deck = document.querySelector('.deck');
+      if (deck) {
+        addEventListener('keydown', (e) => {
+          if (!['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', ' '].includes(e.key)) return;
+          e.preventDefault();
+          const dir = ['ArrowUp', 'ArrowLeft'].includes(e.key) ? -1 : 1;
+          deck.scrollBy({ top: dir * deck.clientHeight, behavior: 'smooth' });
+        });
+      }
+    </script>
+  </body>
+</html>
