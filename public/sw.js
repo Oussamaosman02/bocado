@@ -1,5 +1,5 @@
 // Bocado service worker: app shell cache-first, rates network-first, everything else network-only.
-const SHELL = 'bocado-shell-v8';
+const SHELL = 'bocado-shell-v9';
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png'])).then(() => self.skipWaiting()));
 });

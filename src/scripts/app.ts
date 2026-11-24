@@ -1192,7 +1192,8 @@ async function ensureMap() {
   map = L.map('map', { zoomControl: false, attributionControl: true }).setView([c.lat, c.lon], 15);
   const dark = matchMedia('(prefers-color-scheme: dark)').matches;
   // OSM's own tiles: free with attribution (CARTO now needs a key). Dark mode = CSS-inverted tiles.
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+  // OSM blocks tiles without a Referer; the server's Referrer-Policy is same-origin, so send our origin for tiles only.
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap', referrerPolicy: 'strict-origin-when-cross-origin' } as L.TileLayerOptions).addTo(map);
   $('map').classList.toggle('dark-tiles', dark);
   markerLayer = L.layerGroup().addTo(map);
   map.on('moveend', () => {
