@@ -92,6 +92,11 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
 
       <!-- ASK -->
       <section id="view-ask" class="view" hidden>
+        <div class="chat-top" id="chatTop" hidden>
+          <button type="button" class="chip" id="chatsBtn"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg>Chats <i id="chatsCount"></i></button>
+          <span class="chat-title" id="chatTitle">New chat</span>
+          <button type="button" class="chip" id="newChatBtn" aria-label="New chat"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>New</button>
+        </div>
         <div id="chat" class="chat">
           <div class="hello">
             <p class="big">Ask the food scout</p>
@@ -214,6 +219,19 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
           <button value="apply" class="primary wide" id="fApply">Show places</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="chatsDlg" class="sheet-dlg">
+      <div class="sheet chats-sheet">
+        <div class="sheet-head"><h2>Chats</h2><button type="button" class="link-btn" id="convNew">+ New chat</button></div>
+        <input id="convSearch" class="conv-search" type="search" placeholder="Search your chats…" autocomplete="off" />
+        <ul class="conv-list" id="convList"></ul>
+        <details class="conv-archived" id="convArchived" hidden>
+          <summary>Archived <span id="convArchCount"></span></summary>
+          <ul class="conv-list" id="convArchList"></ul>
+        </details>
+        <form method="dialog" class="sheet-foot"><button class="primary wide">Done</button></form>
+      </div>
     </dialog>
 
     <dialog id="sortDlg" class="sheet-dlg">
