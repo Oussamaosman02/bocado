@@ -13,6 +13,7 @@ import { generateImage } from './images';
 import { saveDoc, safeImage, type DocSection } from './docs';
 import { routeTimes } from './routes';
 import { isMapsLink, resolveMapsLink, readUrl, readFiles, type Attachment } from './web';
+import { FU_RE, maybeFollowups, splitFollowups } from '../followups';
 
 export type AgentEvent =
   | { t: 'status'; text: string }
@@ -22,7 +23,35 @@ export type AgentEvent =
   | { t: 'text'; text: string }
   | { t: 'delta'; text: string }
   | { t: 'done'; ctx: string; cost: number }
+  | { t: 'chips'; items: string[] }
   | { t: 'error'; text: string };
+
+/** Wraps the delta emitter: holds back a trailing partial line that may be FOLLOWUPS and drops it once it is. */
+function followupsFilter(out: (s: string) => void) {
+  let line = '';
+  let cut = false;
+  return (d: string) => {
+    if (cut) return;
+    line += d;
+    let flush = '';
+    let nl: number;
+    while ((nl = line.indexOf('\n')) >= 0) {
+      const l = line.slice(0, nl);
+      if (FU_RE.test(l)) {
+        cut = true;
+        line = '';
+        break;
+      }
+      flush += l + '\n';
+      line = line.slice(nl + 1);
+    }
+    if (!cut && line && !maybeFollowups(line)) {
+      flush += line;
+      line = '';
+    }
+    if (flush) out(flush);
+  };
+}
 
 export type ChatTurn = { role: 'user' | 'assistant'; content: string; ctx?: string };
 export type AgentInput = { history: ChatTurn[]; lat: number; lon: number; prefs: Prefs; city?: string; cc?: string; attachments?: Attachment[] };
@@ -129,6 +158,7 @@ Accuracy (most important):
 - Links: whenever the user pastes a URL (Google Maps short links included), call open_link first. To check a place by name, search_places with its exact name usually returns it as the first result.
 - Attached photos/PDFs arrive already transcribed in the user's message; use them (menus, ingredient lists, screenshots of places).
 - Answer in the user's language, concise, mobile-friendly Markdown: short bullets, bold place names, link Google Maps URLs.
+- End EVERY final answer with one last line, exactly: FOLLOWUPS: a | b | c — 2 to 4 short next questions the user would tap (max ~6 words each, in the user's language, specific to this answer, e.g. "Solo los abiertos ahora | Más baratos | Hazme la guía en PDF"). No text after that line; never mention it.
 ${UNTRUSTED_RULE}`;
 }
 
@@ -246,12 +276,14 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
     if (stop) {
       messages.push({ role: 'user', content: late ? '(Time is up: answer now with what you have, no more tools. Say briefly what you could not check.)' : '(Budget for this request reached: answer now with what you have, no more tools.)' });
     }
-    const r = await chatStream({ ...modelFor('orchestrator'), task: 'orchestrator', messages, tools: stop ? undefined : TOOLS, maxTokens: 3000, timeoutMs: 45_000 }, (d) => emit({ t: 'delta', text: d }));
+    const r = await chatStream({ ...modelFor('orchestrator'), task: 'orchestrator', messages, tools: stop ? undefined : TOOLS, maxTokens: 3000, timeoutMs: 45_000 }, followupsFilter((d) => emit({ t: 'delta', text: d })));
     cost += r.cost;
     if (!r.toolCalls.length) {
-      emit({ t: 'text', text: r.content });
+      const fin = splitFollowups(r.content);
+      if (fin.chips.length) emit({ t: 'chips', items: fin.chips });
+      emit({ t: 'text', text: fin.text });
       emit({ t: 'done', ctx: [...new Set(ctx)].slice(-15).join('\n'), cost: +cost.toFixed(4) });
-      await logTurn({ q: lastUser, tools: log, answer: r.content, cost: +cost.toFixed(4), ms: Date.now() - started, model: r.model });
+      await logTurn({ q: lastUser, tools: log, answer: fin.text, chips: fin.chips, cost: +cost.toFixed(4), ms: Date.now() - started, model: r.model });
       return;
     }
     messages.push({ role: 'assistant', content: r.content || null, tool_calls: r.toolCalls });

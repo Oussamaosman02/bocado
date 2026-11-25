@@ -33,6 +33,10 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Bocado" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="application-name" content="Bocado" />
   </head>
   <body>
     <header class="top">
@@ -105,13 +109,8 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
         <div id="chat" class="chat">
           <div class="hello">
             <p class="big">Ask the food scout</p>
-            <p class="hint">It searches, sends specialist agents to read menus and reviews, checks Xiaohongshu and Reddit, and makes guides, slide decks and infographics you can save as PDF.</p>
-            <div class="suggest" id="askQuick">
-              <button>Best pork-free breakfast with chocolate near me, under €8 each</button>
-              <button>Plan tomorrow's food day around here as a printable guide with photos</button>
-              <button>Make a budget infographic for a local street-food day</button>
-              <button>Any food scams or tourist traps to avoid around here?</button>
-            </div>
+            <p class="hint">It reads menus, reviews, Xiaohongshu and Reddit for you, and makes guides you can save as PDF. Try one:</p>
+            <div class="starters" id="askQuick"></div>
           </div>
         </div>
         <form id="askForm" class="askbar">
@@ -119,8 +118,10 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
           <button type="button" class="attach" id="askAttach" aria-label="Attach photos or a PDF"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/></svg></button>
           <input type="file" id="askFile" accept="image/*,application/pdf" multiple hidden />
           <textarea id="askInput" rows="1" placeholder="Ask or paste a link…" enterkeyhint="send"></textarea>
+          <button type="button" class="mic" id="askMic" aria-label="Dictate" aria-pressed="false" hidden><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
           <button class="send" type="submit" aria-label="Send">↑</button>
         </form>
+        <button type="button" class="scroll-pill" id="scrollPill" aria-label="Jump to the latest answer" hidden>↓</button>
       </section>
 
       <!-- SAVED -->
@@ -325,5 +326,6 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
     <script>
       import '../scripts/app.ts';
     </script>
+    <div id="pwaBanner" class="pwa-banner" role="status" aria-live="polite" hidden></div>
   </body>
 </html>

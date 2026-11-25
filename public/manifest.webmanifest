@@ -1,15 +1,23 @@
 {
+  "id": "/",
   "name": "Bocado — eat well abroad",
   "short_name": "Bocado",
   "description": "Real menu prices in your currency, diet checks and fake-review detection for restaurants abroad.",
+  "lang": "en",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#fbf7f1",
-  "theme_color": "#d9480f",
+  "background_color": "#f6f5f2",
+  "theme_color": "#f6f5f2",
+  "categories": ["food", "travel"],
   "icons": [
     { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" },
-    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Ask AI", "short_name": "Ask AI", "url": "/?view=ask", "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }] },
+    { "name": "Map", "short_name": "Map", "url": "/?view=map", "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }] }
   ]
 }

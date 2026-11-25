@@ -1,4 +1,5 @@
 import { md, esc } from '../lib/md';
+import { hideFollowups, splitFollowups } from '../lib/followups';
 import { countryAt, countryByCode } from '../lib/countries';
 
 /* ======================================================================= types */
@@ -46,7 +47,7 @@ type Filters = {
   cuisines: string[]; local: boolean; chains: boolean; gems: boolean; dietHide: boolean;
 };
 type FileMeta = { kind: 'image' | 'pdf'; name: string; thumb?: string };
-type Turn = { role: 'user' | 'assistant'; content: string; ctx?: string; extras?: string; files?: FileMeta[] };
+type Turn = { role: 'user' | 'assistant'; content: string; ctx?: string; extras?: string; files?: FileMeta[]; chips?: string[]; vote?: 'up' | 'down'; note?: string };
 type Pending = FileMeta & { data: string };
 
 /* ======================================================================= consts */
@@ -1161,12 +1162,13 @@ function renderActions(p: Place, pr: Profile | null) {
   const items = [
     `<a class="act primary-act" href="${esc(dir)}" target="_blank" rel="noopener"><span class="bubble">${ICON.nav}</span>Directions</a>`,
     `<button class="act" id="aAi"><span class="bubble">${ICON.spark}</span>AI check</button>`,
+    `<button class="act" data-ask-name="${esc(p.name)}" data-ask-url="${esc(maps)}"><span class="bubble"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg></span>Ask AI</button>`,
     pr?.phone ? `<a class="act" href="tel:${esc(pr.phone.replace(/\s/g, ''))}"><span class="bubble">${ICON.phone}</span>Call</a>` : '',
     web ? `<a class="act" href="${esc(web)}" target="_blank" rel="noopener"><span class="bubble">${ICON.globe}</span>Website</a>` : '',
     `<a class="act" href="${esc(maps)}" target="_blank" rel="noopener"><span class="bubble">${ICON.pin}</span>Google</a>`,
     `<button class="act" id="aShare"><span class="bubble">${ICON.share}</span>Share</button>`,
   ].filter(Boolean);
-  $('pActions').innerHTML = items.slice(0, 5).join('');
+  $('pActions').innerHTML = items.join('');
   $('aAi').onclick = () => runAi(p);
   const share = document.getElementById('aShare');
   if (share) share.onclick = async () => {
@@ -1467,11 +1469,13 @@ function renderChat(focus: 'answer' | 'bottom' | 'none' = 'bottom') {
   c.querySelectorAll('.msg').forEach((m) => m.remove());
   chatHistory = convs.find((x) => x.id === convId)?.turns ?? [];
   (c.querySelector('.hello') as HTMLElement).hidden = chatHistory.length > 0;
+  if (!chatHistory.length) paintStarters();
+  syncDraft();
   paintChatTop();
   const busy = busyConvs.has(convId);
   if (rewind && rewind.conv !== convId) rewind = null;
   chatHistory.forEach((t, i) => {
-    if (t.role !== 'user') return void bubble('bot', (t.extras ?? '') + md(t.content));
+    if (t.role !== 'user') return void bubble('bot', (t.extras ?? '') + md(t.content) + answerActions(t, i, busy));
     const b = bubble('user', filesHtml(t.files) + linkify(esc(t.content)));
     b.dataset.i = String(i);
     b.classList.add('rw-able');
@@ -1488,7 +1492,7 @@ function renderChat(focus: 'answer' | 'bottom' | 'none' = 'bottom') {
   for (const q of queues.get(convId) ?? []) {
     const b = bubble('user', filesHtml(q.files) + linkify(esc(q.text)));
     b.classList.add('queued');
-    b.insertAdjacentHTML('beforeend', `<div class="q-note"><span>Queued — will be answered next</span><button type="button" class="q-x" data-q="${q.id}" aria-label="Cancel this message">✕</button></div>`);
+    b.insertAdjacentHTML('beforeend', `<div class="q-note"><span>${navigator.onLine ? 'Queued — will be answered next' : 'Offline — will send when you’re back online'}</span><button type="button" class="q-x" data-q="${q.id}" aria-label="Cancel this message">✕</button></div>`);
   }
   if (editing?.conv === convId) {
     const n = bubble('step', `Editing a message: send to replace it and everything after it. <button type="button" class="rw-link" data-rw="edit-cancel">Cancel</button>`);
@@ -1518,6 +1522,128 @@ function rewindMenu(i: number, busy: boolean) {
   else
     m.innerHTML = `<span class="rw-act"><button type="button" data-rw="edit">${ICON_EDIT} Edit &amp; resend</button>${after > 0 ? `<button type="button" data-rw="back">↩ Go back here</button>` : ''}</span>`;
   return m;
+}
+/* answer actions: copy / share / 👍👎 under each bot answer, follow-up chips + retry on the last one */
+let whyOpen: { conv: string; i: number } | null = null;
+const ICON_COPY = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>';
+const ICON_UP = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm0 0 4-8a3 3 0 0 1 3 3v4h5.5a2 2 0 0 1 2 2.3l-1.4 8A2 2 0 0 1 18.1 21H7"/></svg>';
+const ICON_DOWN = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 14V3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1Zm0 0-4 8a3 3 0 0 1-3-3v-4H4.5a2 2 0 0 1-2-2.3l1.4-8A2 2 0 0 1 5.9 3H17"/></svg>';
+const ICON_RETRY = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
+const isErrorTurn = (t: Turn) => /(^|\n\n)⚠️ /.test(t.content) || t.content === '(no answer)';
+function answerActions(t: Turn, i: number, busy: boolean) {
+  if (t.content === '(stopped)' && !t.extras) return '';
+  const last = i === chatHistory.length - 1 && !busy && !(queues.get(convId)?.length);
+  const err = isErrorTurn(t);
+  const why = whyOpen?.conv === convId && whyOpen.i === i && t.vote === 'down';
+  return `<div class="ans-acts" data-i="${i}">`
+    + (err && last ? `<button type="button" class="ans-retry" data-ans="retry">${ICON_RETRY} Try again</button>` : '')
+    + `<button type="button" data-ans="copy" aria-label="Copy answer">${ICON_COPY}<span>Copy</span></button>`
+    + `<button type="button" data-ans="share" aria-label="Share answer">${ICON.share}<span>Share</span></button>`
+    + (err ? '' : `<span class="ans-votes"><button type="button" data-ans="up" aria-label="Good answer" aria-pressed="${t.vote === 'up'}">${ICON_UP}</button><button type="button" data-ans="down" aria-label="Bad answer" aria-pressed="${t.vote === 'down'}">${ICON_DOWN}</button></span>`)
+    + `</div>`
+    + (why ? `<form class="ans-why" data-i="${i}"><input name="note" maxlength="300" placeholder="What was wrong? (optional)" value="${esc(t.note ?? '')}" enterkeyhint="send" autocomplete="off"><button type="submit">Send</button></form>` : '')
+    + (t.vote === 'down' && t.note && !why ? `<p class="ans-thanks">Thanks, noted.</p>` : '')
+    + (last && !err && t.chips?.length ? `<div class="ans-chips">${t.chips.map((c) => `<button type="button" class="ans-chip" data-ans="chip" data-chip="${esc(c)}">${esc(c)}</button>`).join('')}</div>` : '');
+}
+/** Markdown → readable plain text for copy/share (no **, #, link syntax). */
+function plainText(s: string) {
+  return s
+    .replace(/\r/g, '')
+    .replace(/```[a-z]*\n?/gi, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, txt: string, u: string) => (txt === u ? u : `${txt} (${u})`))
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^(\s*)[-*+]\s+/gm, '$1• ')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, '$1$2')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^>\s?/gm, '')
+    .replace(/^\s*(---+|\*\*\*+)\s*$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+async function copyText(s: string) {
+  try {
+    await navigator.clipboard.writeText(s);
+    return true;
+  } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = s;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  ta.remove();
+  return ok;
+}
+function flashBtn(b: HTMLElement, label: string) {
+  const s = b.querySelector('span');
+  if (!s) return;
+  const was = s.textContent;
+  s.textContent = label;
+  b.classList.add('done');
+  setTimeout(() => { s.textContent = was; b.classList.remove('done'); }, 1600);
+}
+function sendFeedback(c: Conv, i: number) {
+  const t = c.turns[i];
+  const q = [...c.turns.slice(0, i)].reverse().find((x) => x.role === 'user')?.content ?? '';
+  fetch('/api/feedback', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-app-key': key ?? '' },
+    body: JSON.stringify({ ref: `${c.id}:${i}`, q, answer: t.content.slice(0, 2000), vote: t.vote ?? 'none', note: t.note ?? '', convTitle: c.title }),
+  }).catch(() => {});
+}
+async function onAnswerTap(e: MouseEvent) {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-ans]');
+  if (!b) return;
+  const act = b.dataset.ans!;
+  if (act === 'chip') return void ask(b.dataset.chip ?? '');
+  const c = convs.find((x) => x.id === convId);
+  const i = Number(b.closest<HTMLElement>('.ans-acts')?.dataset.i);
+  const t = c?.turns[i];
+  if (!c || !t || t.role !== 'assistant') return;
+  const text = plainText(t.content.replace(/\n*\(stopped\)$/, ''));
+  if (act === 'copy') return void flashBtn(b, (await copyText(text)) ? 'Copied' : 'Copy failed');
+  if (act === 'share') {
+    if (navigator.share) {
+      try { await navigator.share({ title: c.title || 'Bocado', text }); } catch {}
+      return;
+    }
+    return void flashBtn(b, (await copyText(text)) ? 'Copied' : 'Copy failed');
+  }
+  if (act === 'up' || act === 'down') {
+    t.vote = t.vote === act ? undefined : act;
+    if (t.vote !== 'down') t.note = undefined;
+    whyOpen = t.vote === 'down' ? { conv: c.id, i } : null;
+    saveConvs();
+    sendFeedback(c, i);
+    renderChat('none');
+    if (whyOpen) document.querySelector<HTMLInputElement>('.ans-why input')?.focus({ preventScroll: true });
+    return;
+  }
+  if (act === 'retry') {
+    if (busyConvs.has(c.id) || i !== c.turns.length - 1) return;
+    const u = c.turns[i - 1];
+    if (u?.role !== 'user') return;
+    c.turns.splice(i - 1); // drop the failed answer and its question: answer() re-adds the question
+    return answer(c, u.content, []);
+  }
+}
+function onAnswerSubmit(e: SubmitEvent) {
+  const f = (e.target as HTMLElement).closest<HTMLFormElement>('form.ans-why');
+  if (!f) return;
+  e.preventDefault();
+  const c = convs.find((x) => x.id === convId);
+  const i = Number(f.dataset.i);
+  const t = c?.turns[i];
+  if (!c || !t) return;
+  t.note = String(new FormData(f).get('note') ?? '').trim().slice(0, 300) || undefined;
+  whyOpen = null;
+  saveConvs();
+  if (t.note) sendFeedback(c, i);
+  renderChat('none');
 }
 function onChatTap(e: MouseEvent) {
   const t = e.target as HTMLElement;
@@ -1664,6 +1790,8 @@ function trackAskbar() {
 }
 function setupConvs() {
   $('chat').addEventListener('click', onChatTap);
+  $('chat').addEventListener('click', onAnswerTap);
+  $('chat').addEventListener('submit', onAnswerSubmit);
   $('chatsBtn').onclick = () => { convQuery = ''; ($('convSearch') as HTMLInputElement).value = ''; confirmDel = ''; renaming = ''; paintConvs(); openDialog('chatsDlg'); };
   $('newChatBtn').onclick = newChat;
   $('convNew').onclick = () => { closeDialog('chatsDlg'); newChat(); };
@@ -1845,8 +1973,10 @@ async function ask(text: string) {
   if (editing?.conv === conv.id && !busyConvs.has(conv.id)) conv.turns.splice(editing.i);
   editing = null;
   rewind = null;
+  buzz(10);
   // one answer at a time per chat: a message sent meanwhile waits its turn, so turns stay user/assistant/user…
-  if (busyConvs.has(conv.id)) {
+  // offline: it waits in the same queue and goes out on the 'online' event (see flushQueues)
+  if (busyConvs.has(conv.id) || !navigator.onLine) {
     queues.set(conv.id, [...(queues.get(conv.id) ?? []), { id: newId(), text, files }]);
     saveConvs();
     return renderChat('bottom');
@@ -1862,6 +1992,7 @@ async function answer(conv: Conv, text: string, files: Pending[]) {
   saveConvs();
   turns.push({ role: 'user', content: text, files: files.map(({ kind, name, thumb }) => ({ kind, name, thumb })) });
   let stopped = false;
+  let failed = false;
   const work = workCard(() => { stopped = true; ctrl.abort(); });
   const step = work.el;
   let extras = '';
@@ -1879,7 +2010,7 @@ async function answer(conv: Conv, text: string, files: Pending[]) {
       if (step.isConnected) step.before(live);
       else live.remove(); // this chat is not on screen: keep it off-DOM until it is shown again
     }
-    live.innerHTML = extras + md(liveText);
+    live.innerHTML = extras + md(hideFollowups(liveText));
     if (follow) live.scrollIntoView({ block: 'end' });
   };
   let lastEvent = Date.now();
@@ -1904,6 +2035,7 @@ async function answer(conv: Conv, text: string, files: Pending[]) {
     let buf = '';
     let answer = '';
     let ctx = '';
+    let chips: string[] = [];
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -1934,15 +2066,22 @@ async function answer(conv: Conv, text: string, files: Pending[]) {
         }
         else if (e.t === 'image') extras += `<p><img src="${esc(e.url)}" alt=""></p>`;
         else if (e.t === 'doc') extras += `<p><a class="doclink" href="${esc(e.url)}" target="_blank">${e.kind === 'slides' ? '🖥️' : '📄'} ${esc(e.title)} · open or save as PDF</a></p>`;
-        else if (e.t === 'text') answer = e.text;
+        else if (e.t === 'text') {
+          const f = splitFollowups(String(e.text ?? '')); // the server strips it already; belt and braces
+          answer = f.text;
+          if (f.chips.length && !chips.length) chips = f.chips;
+        }
         else if (e.t === 'done') ctx = e.ctx;
+        else if (e.t === 'chips') chips = Array.isArray(e.items) ? e.items.map(String).slice(0, 4) : [];
         else if (e.t === 'error') throw new Error(e.text);
       }
     }
-    turns.push({ role: 'assistant', content: answer || '(no answer)', ctx, extras });
+    turns.push({ role: 'assistant', content: answer || '(no answer)', ctx, extras, chips: chips.length ? chips : undefined });
   } catch (err: any) {
+    liveText = hideFollowups(liveText).trimEnd();
     if (stopped) turns.push({ role: 'assistant', content: `${liveText ? `${liveText}\n\n` : ''}(stopped)`, extras });
     else {
+      failed = true;
       const msg = err?.name === 'AbortError' ? 'This is taking too long: the data source seems stuck. Please ask again in a moment.' : err.message;
       turns.push({ role: 'assistant', content: liveText ? `${liveText}\n\n⚠️ ${msg}` : `⚠️ ${msg}`, extras });
     }
@@ -1958,9 +2097,10 @@ async function answer(conv: Conv, text: string, files: Pending[]) {
   step.remove();
   live?.remove();
   // next queued message of this chat (still there if the chat was not deleted meanwhile)
-  const next = convs.includes(conv) ? queues.get(conv.id)?.shift() : undefined;
+  const next = convs.includes(conv) && navigator.onLine ? queues.get(conv.id)?.shift() : undefined;
   if (convId === conv.id) renderChat(next ? 'bottom' : 'answer'); // the user may have switched to another chat meanwhile
   else paintChatTop();
+  if (!stopped) answerSignal(failed);
   if (next) answer(conv, next.text, next.files);
 }
 
@@ -1986,7 +2126,7 @@ async function show(name: string) {
   }
 }
 
-document.querySelectorAll<HTMLButtonElement>('.tabbar button').forEach((b) => (b.onclick = () => show(b.dataset.view!)));
+document.querySelectorAll<HTMLButtonElement>('.tabbar button').forEach((b) => (b.onclick = () => (view === 'ask' && b.dataset.view === 'ask' ? jumpLatest() : show(b.dataset.view!))));
 $('searchForm').onsubmit = (e) => {
   e.preventDefault();
   ($('q') as HTMLInputElement).blur();
@@ -2015,13 +2155,18 @@ $('recenter').onclick = async () => {
   await gps();
   if (loc && map) map.setView([loc.lat, loc.lon], 16);
 };
-$('askQuick').querySelectorAll<HTMLButtonElement>('button').forEach((b) => (b.onclick = () => ask(b.textContent!.trim())));
+$('askQuick').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-k]');
+  if (b) useStarter(b);
+});
 const askInput = $('askInput') as HTMLTextAreaElement;
 $('askForm').onsubmit = (e) => {
   e.preventDefault();
+  stopDictation();
   const v = askInput.value;
   askInput.value = '';
   askInput.style.height = 'auto';
+  dropDraft(draftOwner);
   ask(v);
 };
 // place cards in answers and in the loading card (one delegated handler: cards are re-rendered often)
@@ -2044,15 +2189,268 @@ askInput.onpaste = (e) => {
   }
 };
 askInput.onkeydown = (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) {
+  // never send while an IME (Chinese/Japanese/Thai input…) is still composing: that Enter picks a word
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
     $<HTMLFormElement>('askForm').requestSubmit();
   }
 };
-askInput.oninput = () => {
+askInput.oninput = (e) => {
   askInput.style.height = 'auto';
   askInput.style.height = `${Math.min(140, askInput.scrollHeight)}px`;
+  if (e.isTrusted && dictating) stopDictation(); // the user types over the dictation: let them
+  saveDraft();
 };
+
+/* ------------------------------------------------------------ composer & scroll */
+
+/* drafts: unsent text is kept per chat (bocado:draft:<convId>, 'new' for a chat not created yet) */
+const draftKey = (id: string) => `draft:${id || 'new'}`;
+let draftOwner: string | null = null; // the chat whose draft is in the box right now
+function saveDraft() {
+  if (draftOwner === null) return;
+  if (askInput.value.trim()) store.set(draftKey(draftOwner), askInput.value);
+  else dropDraft(draftOwner);
+}
+function dropDraft(id: string | null) {
+  if (id === null) return;
+  try { localStorage.removeItem(`bocado:${draftKey(id)}`); } catch { /* private mode */ }
+}
+/** Called on every chat render: when another chat is shown, park this draft and bring back that one's. */
+function syncDraft() {
+  if (draftOwner === convId) return;
+  saveDraft();
+  draftOwner = convId;
+  if (editing?.conv === convId) return; // Edit & resend already filled the box
+  stopDictation(true);
+  askInput.value = store.get(draftKey(convId), '');
+  askInput.style.height = 'auto';
+  if (askInput.value) askInput.style.height = `${Math.min(140, askInput.scrollHeight)}px`;
+}
+
+/* feedback: a tiny buzz on send / answer / error, and a title badge when the answer lands in a background tab */
+function buzz(p: number | number[]) {
+  try {
+    if ('vibrate' in navigator && !matchMedia('(prefers-reduced-motion: reduce)').matches) navigator.vibrate(p);
+  } catch { /* unsupported */ }
+}
+const READY_TITLE = '(1) Answer ready · Bocado';
+let titleBeforeBadge = '';
+function answerSignal(failed: boolean) {
+  buzz(failed ? [30, 40, 30] : 20);
+  if (!document.hidden || document.title === READY_TITLE) return;
+  titleBeforeBadge = document.title;
+  document.title = READY_TITLE;
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && document.title === READY_TITLE) document.title = titleBeforeBadge || 'Bocado';
+});
+
+/* offline: messages wait in the chat queue (see ask) and go out when the connection is back */
+function flushQueues() {
+  for (const [id, list] of queues) {
+    const c = convs.find((x) => x.id === id);
+    if (!c || busyConvs.has(id) || !list.length) continue;
+    const next = list.shift()!;
+    answer(c, next.text, next.files);
+  }
+}
+addEventListener('online', () => {
+  if (view === 'ask') renderChat('none');
+  flushQueues();
+});
+addEventListener('offline', () => view === 'ask' && renderChat('none'));
+
+/* voice dictation (Web Speech API): fills the box live, keeps listening until tapped again; never auto-sends */
+const SpeechRec: any = (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition;
+let rec: any = null;
+let dictating = false;
+function paintMic(note = '') {
+  const b = $('askMic');
+  b.classList.toggle('on', dictating);
+  b.setAttribute('aria-pressed', String(dictating));
+  b.setAttribute('aria-label', dictating ? 'Stop dictation' : 'Dictate');
+  askInput.placeholder = note || (dictating ? 'Listening… tap the mic to stop' : 'Ask or paste a link…');
+  if (note) setTimeout(() => askInput.placeholder === note && paintMic(), 4000);
+}
+function startDictation() {
+  if (!SpeechRec || dictating) return;
+  const r = new SpeechRec();
+  r.lang = navigator.language || 'en-US';
+  r.interimResults = true;
+  r.continuous = true;
+  let base = askInput.value;
+  let starts: number[] = [];
+  const join = (a: string, b: string) => (!b ? a : !a.trim() ? b : /\s$/.test(a) ? a + b : `${a} ${b}`);
+  r.onresult = (e: any) => {
+    if (rec !== r) return; // discarded (sent or switched chat)
+    let said = '';
+    for (let i = 0; i < e.results.length; i++) said += e.results[i][0].transcript;
+    askInput.value = join(base, said.trim());
+    askInput.dispatchEvent(new Event('input'));
+  };
+  r.onerror = (e: any) => {
+    const blocked = e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture';
+    if (!blocked && e.error !== 'network') return; // 'no-speech' / 'aborted': onend restarts or stops
+    dictating = false;
+    paintMic(blocked ? 'Microphone blocked: allow it in the browser settings' : 'Dictation needs a connection');
+  };
+  r.onend = () => {
+    if (rec !== r) return;
+    if (!dictating) { rec = null; return paintMic(); }
+    // the browser stops after a pause: start a new session that appends to what is in the box now
+    starts = [...starts.filter((t) => Date.now() - t < 5000), Date.now()];
+    if (starts.length > 4) { dictating = false; rec = null; return paintMic(); }
+    base = askInput.value;
+    try { r.start(); } catch { dictating = false; rec = null; paintMic(); }
+  };
+  rec = r;
+  dictating = true;
+  try { r.start(); } catch { dictating = false; rec = null; }
+  paintMic();
+  if (dictating) buzz(10);
+}
+/** Tap to stop keeps the last words (they land in onresult); `discard` drops anything still coming. */
+function stopDictation(discard = false) {
+  if (!rec) return;
+  dictating = false;
+  const r = rec;
+  if (discard) rec = null;
+  try { discard ? r.abort() : r.stop(); } catch { /* already stopped */ }
+  paintMic();
+}
+
+/* empty chat: starter cards built from the time of day, the city and the user's diet */
+const STARTERS = new Map<string, string>();
+function dietWords() {
+  return prefs.diet.map((d) => DIETS.find((x) => x[0] === d)?.[1].replace(/^[^\p{L}]+/u, '').toLowerCase()).filter(Boolean).join(', ');
+}
+function paintStarters() {
+  const h = new Date().getHours();
+  const [icon, meal] = h >= 5 && h < 11 ? ['🍳', 'breakfast'] : h >= 11 && h < 15 ? ['🍜', 'lunch'] : h >= 15 && h < 17 ? ['☕', 'coffee & a snack'] : h >= 17 && h < 22 ? ['🍛', 'dinner'] : ['🌙', 'late-night snack'];
+  const city = loc?.label?.split(',')[0]?.trim() ?? '';
+  const where = city ? `in ${city}` : 'around here';
+  const diet = dietWords();
+  const cards: [string, string, string, string, string][] = [
+    ['meal', icon, `${meal[0].toUpperCase()}${meal.slice(1)} near me, open now`, diet ? `${diet} · ${where}` : where, `Best ${meal} near me ${where} that's open now${diet ? ` (${diet})` : ''}. Give me 3 options with the price per person.`],
+    ['local', '🥘', 'Must-try local dishes', `What ${city || 'this place'} is known for`, `What are the must-try local dishes ${where}, and where near me do they do them best${diet ? ` (${diet})` : ''}?`],
+    ['plan', '🗺️', "Plan tomorrow's food day", 'A printable guide with photos', `Plan tomorrow's food day ${where} as a printable guide with photos${diet ? ` (${diet})` : ''}.`],
+    ['traps', '⚠️', 'Scams & tourist traps', `What to avoid ${where}`, `Any food scams or tourist traps to avoid ${where}?`],
+    ['link', '📍', 'Paste a Google Maps link', 'Is it worth it? Real prices', ''],
+    ['menu', '📷', 'Send a menu photo', 'What to order & cost per person', ''],
+  ];
+  STARTERS.clear();
+  cards.forEach(([k, , , , p]) => STARTERS.set(k, p));
+  $('askQuick').innerHTML = cards.map(([k, i, t, s]) => `<button type="button" data-k="${k}"><span class="st-i" aria-hidden="true">${i}</span><b>${esc(t)}</b><small>${esc(s)}</small></button>`).join('');
+}
+function fillBox(text: string) {
+  askInput.value = text;
+  askInput.dispatchEvent(new Event('input'));
+  askInput.focus();
+  askInput.setSelectionRange(text.length, text.length);
+}
+async function useStarter(b: HTMLButtonElement) {
+  const k = b.dataset.k!;
+  if (k === 'menu') {
+    const diet = dietWords();
+    fillBox(`What should I order here? Price per person in ${prefs.homeCurrency}${diet ? ` (${diet})` : ''}.`);
+    return ($('askFile') as HTMLInputElement).click();
+  }
+  if (k === 'link') {
+    // if a Maps link is already on the clipboard, use it; otherwise leave the box ready for a paste
+    const clip = await navigator.clipboard?.readText?.().catch(() => '') ?? '';
+    const url = clip.match(/https?:\/\/(?:maps\.app\.goo\.gl|goo\.gl\/maps|(?:www\.)?google\.[a-z.]+\/maps)\S*/i)?.[0];
+    if (url) return submitText(`Is this place worth it? ${url}`);
+    return fillBox('Is this place worth it? ');
+  }
+  const p = STARTERS.get(k);
+  if (p) submitText(p);
+}
+/** Starters go through the box (so they look typed), unless there is a draft in it: then they are sent alone. */
+function submitText(text: string) {
+  if (askInput.value.trim()) return ask(text);
+  askInput.value = text;
+  $<HTMLFormElement>('askForm').requestSubmit();
+}
+/** ?prompt=… (from a shortcut or a shared link) prefills a new chat's box; the URL is cleaned right away. */
+function takePromptParam() {
+  const u = new URL(location.href);
+  const p = u.searchParams.get('prompt');
+  if (p === null) return;
+  u.searchParams.delete('prompt');
+  history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+  if (!p.trim()) return;
+  show('ask');
+  if (chatHistory.length) newChat();
+  fillBox(p.slice(0, 2000));
+}
+
+/* scroll pill: shown when the reader is away from the bottom; says "New answer" if one landed out of sight */
+const chatMsgs = () => [...$('chat').querySelectorAll<HTMLElement>('.msg:not(.rw-menu)')];
+const askbarTop = () => document.querySelector('.askbar')?.getBoundingClientRect().top ?? innerHeight;
+let pillNew = false;
+let pillSig = '';
+let pillRaf = 0;
+let pillT = 0;
+function paintPill() {
+  pillRaf = 0;
+  const ms = chatMsgs();
+  const away = view === 'ask' && ms.length > 0 && !nearBottom();
+  const bots = ms.filter((m) => m.classList.contains('bot'));
+  const lastBot = bots[bots.length - 1];
+  if (!away || (lastBot && lastBot.getBoundingClientRect().top < askbarTop() - 24)) pillNew = false; // its start is in sight
+  const pill = $('scrollPill');
+  pill.hidden = !away;
+  pill.classList.toggle('new', pillNew);
+  pill.innerHTML = pillNew ? '<span aria-hidden="true">↓</span> New answer' : '<span aria-hidden="true">↓</span>';
+}
+function watchChat() {
+  const sig = () => {
+    const b = $('chat').querySelectorAll('.msg.bot');
+    return `${convId}:${b.length}:${b[b.length - 1]?.textContent?.length ?? 0}`;
+  };
+  pillSig = sig();
+  // after a change settles (smooth scrolls included), flag it as new only if it happened out of sight
+  new MutationObserver(() => {
+    clearTimeout(pillT);
+    pillT = window.setTimeout(() => {
+      const s = sig();
+      const sameChat = s.split(':')[0] === pillSig.split(':')[0];
+      if (s !== pillSig && sameChat && view === 'ask' && !nearBottom()) pillNew = true;
+      pillSig = s;
+      paintPill();
+    }, 450);
+  }).observe($('chat'), { childList: true, subtree: true, characterData: true });
+  addEventListener('scroll', () => { if (!pillRaf) pillRaf = requestAnimationFrame(paintPill); }, { passive: true });
+  addEventListener('resize', () => { if (!pillRaf) pillRaf = requestAnimationFrame(paintPill); }, { passive: true });
+}
+/** Pill tap / Ask tab re-tap: show the latest answer; if its start is already in view, go to the very end. */
+function jumpLatest() {
+  const ms = chatMsgs();
+  const last = ms[ms.length - 1];
+  if (!last) return;
+  pillNew = false;
+  const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (last.getBoundingClientRect().top > 220) reveal(last, smooth);
+  else window.scrollTo({ top: document.documentElement.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  paintPill();
+}
+function setupComposer() {
+  if (SpeechRec) {
+    $('askMic').hidden = false;
+    $('askMic').onclick = () => (dictating ? stopDictation() : startDictation());
+  }
+  $('scrollPill').onclick = jumpLatest;
+  watchChat();
+  // place sheet "Ask AI": open the chat with a question about that place (and its Maps link), not sent yet
+  $('placeBody').addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-ask-name]');
+    if (!b) return;
+    closeDialog('placeDlg');
+    show('ask');
+    fillBox(`Tell me about ${b.dataset.askName}: is it worth it for me, what to order and price per person? ${b.dataset.askUrl ?? ''}`.trim());
+  });
+}
 
 // Boot: no popups. The inline gate asks for whatever is missing.
 setupFilters();
@@ -2060,6 +2458,7 @@ setupSort();
 setupListView();
 setupConvs();
 trackAskbar();
+setupComposer();
 $('vClose').onclick = () => closeDialog('viewer');
 if (loc) setLoc(loc);
 if (lastQuery) ($('q') as HTMLInputElement).value = lastQuery;
@@ -2069,4 +2468,5 @@ renderFxChip();
 renderAll();
 if (!loc && key) gps();
 loadRates();
-if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+takePromptParam();
+import { initPwa } from './pwa'; initPwa(); // service worker, update + install banners, ?view= deep links
