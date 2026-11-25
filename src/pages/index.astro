@@ -280,6 +280,15 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
           <label>Home currency <input id="pHome" maxlength="3" value="EUR" autocapitalize="characters" /></label>
           <label>People <input id="pParty" type="number" min="1" max="20" value="2" /></label>
         </div>
+        <fieldset class="travel-seg">
+          <legend>Getting around</legend>
+          <div class="seg3">
+            <label><input type="radio" name="pTravel" value="walk" checked /><span>🚶 Walking</span></label>
+            <label><input type="radio" name="pTravel" value="drive" /><span>🚕 Grab / taxi</span></label>
+            <label><input type="radio" name="pTravel" value="both" /><span>Both</span></label>
+          </div>
+          <small>Times in lists, AI answers and PDF guides use this.</small>
+        </fieldset>
         <label class="switch"><input type="checkbox" id="pChinese" checked /> <span>Include Chinese travellers (Xiaohongshu) in AI checks</span></label>
         <label>Access code <input id="pKey" type="password" autocomplete="current-password" placeholder="from the owner" /></label>
         <div class="sheet-foot"><button value="save" class="primary wide" id="prefsSave">Save</button></div>

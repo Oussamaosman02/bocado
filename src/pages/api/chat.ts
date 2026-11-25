@@ -49,6 +49,7 @@ export const POST: APIRoute = async ({ request }) => {
               homeCurrency: String(p.homeCurrency ?? 'EUR').slice(0, 3),
               partySize: Math.max(1, Math.min(20, Number(p.partySize) || 2)),
               chinese: p.chinese !== false,
+              travel: p.travel === 'drive' || p.travel === 'both' ? p.travel : 'walk',
             },
           },
           emit,

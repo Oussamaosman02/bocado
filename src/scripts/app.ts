@@ -3,7 +3,8 @@ import { countryAt, countryByCode } from '../lib/countries';
 
 /* ======================================================================= types */
 
-type Prefs = { diet: string[]; notes: string; homeCurrency: string; partySize: number; chinese: boolean };
+type Travel = 'walk' | 'drive' | 'both';
+type Prefs = { diet: string[]; notes: string; homeCurrency: string; partySize: number; chinese: boolean; travel?: Travel };
 type Loc = { lat: number; lon: number; label: string; cc?: string };
 type Place = {
   id: string; name: string; rating: number | null; reviews: number; score: number; type: string; types?: string[]; address: string;
@@ -130,6 +131,7 @@ const ICON = {
   share: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></svg>',
   pin: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 21s-7-6.1-7-11.5a7 7 0 0 1 14 0C19 14.9 12 21 12 21Z"/><circle cx="12" cy="9.5" r="2.5"/></svg>',
   walk: '🚶',
+  car: '🚕',
   sort: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4"/></svg>',
 };
 
@@ -163,10 +165,19 @@ function haversine(a: { lat: number; lon: number }, b: { lat: number; lon: numbe
 }
 const distOf = (p: Place) => (loc && p.lat ? haversine(loc, p) : p.distanceM);
 const walkMin = (m: number) => Math.max(1, Math.round((m * DETOUR) / WALK_M_PER_MIN));
+/** City driving (Grab/taxi): ~22 km/h with a longer street detour, plus ~2 min to get going. */
+const driveMin = (m: number) => Math.max(3, Math.round((m * 1.4) / 367) + 2);
+const travel = (): Travel => prefs.travel ?? 'walk';
+/** Minutes in the user's chosen way of getting around ('both': walk when it's short, else Grab). */
+function tripMin(m: number): { min: number; icon: string; mode: 'walk' | 'drive' } {
+  const w = walkMin(m);
+  if (travel() === 'drive' || (travel() === 'both' && w > 20)) return { min: driveMin(m), icon: ICON.car, mode: 'drive' };
+  return { min: w, icon: ICON.walk, mode: 'walk' };
+}
 function distLabel(m: number | null) {
   if (m == null) return '';
-  const w = walkMin(m);
-  return w <= 40 ? `${ICON.walk} ${w} min` : m < 10_000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m / 1000)} km`;
+  const t = tripMin(m);
+  return t.min <= (t.mode === 'walk' ? 40 : 60) ? `${t.icon} ${t.min} min` : m < 10_000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m / 1000)} km`;
 }
 const metersLabel = (m: number) => (m < 1000 ? `${m} m` : `${(m / 1000).toFixed(1)} km`);
 
@@ -425,6 +436,7 @@ function openPrefs() {
   ($('pHome') as HTMLInputElement).value = prefs.homeCurrency;
   ($('pParty') as HTMLInputElement).value = String(prefs.partySize);
   ($('pChinese') as HTMLInputElement).checked = prefs.chinese;
+  document.querySelectorAll<HTMLInputElement>('input[name="pTravel"]').forEach((r) => (r.checked = r.value === travel()));
   ($('pKey') as HTMLInputElement).value = key;
   openDialog('prefsDlg');
 }
@@ -435,6 +447,7 @@ function savePrefs() {
     homeCurrency: (($('pHome') as HTMLInputElement).value.trim().toUpperCase() || 'EUR').slice(0, 3),
     partySize: Math.max(1, Number(($('pParty') as HTMLInputElement).value) || 2),
     chinese: ($('pChinese') as HTMLInputElement).checked,
+    travel: (document.querySelector<HTMLInputElement>('input[name="pTravel"]:checked')?.value as Travel) ?? 'walk',
   };
   key = ($('pKey') as HTMLInputElement).value.trim();
   store.set('prefs', prefs);
@@ -738,7 +751,7 @@ function paintFilters() {
   ($('fWalk') as HTMLInputElement).value = String(draft.walkMin);
   ($('fKm') as HTMLInputElement).value = String(draft.meters);
   $('fWalkOut').innerHTML = `${draft.walkMin} min walk<small>about ${metersLabel(maxMetersOf({ ...draft, distMode: 'walk' })!)} on foot from you</small>`;
-  $('fKmOut').innerHTML = `${metersLabel(draft.meters)} around you<small>about ${walkMin(draft.meters)} min walking</small>`;
+  $('fKmOut').innerHTML = `${metersLabel(draft.meters)} around you<small>about ${tripMin(draft.meters).min} min ${tripMin(draft.meters).mode === 'walk' ? 'walking' : 'by Grab/taxi'}</small>`;
   $('fMaxPriceCur').textContent = hc;
   for (const [id, k] of [['fLocal', 'local'], ['fChains', 'chains'], ['fGems', 'gems'], ['fDiet', 'dietHide']] as const) ($(id) as HTMLInputElement).checked = draft[k];
   $('fCuisines').querySelectorAll<HTMLButtonElement>('button').forEach((b) => b.classList.toggle('on', draft.cuisines.includes(b.dataset.c!)));
@@ -908,7 +921,7 @@ function rowEl(p: Place, i?: number): HTMLElement {
       <h3>${i != null ? `<span class="rank">${i + 1}</span>` : ''}${esc(p.name)}</h3>
       <div class="ln cu">${esc(p.cuisine || p.type || 'Restaurant')}</div>
       <div class="ln rt">${p.rating ? `<b>${p.rating.toFixed(1)}</b><span class="star">★</span><span class="rc">(${p.reviews.toLocaleString()})</span>${adj}` : '<span class="rc">No rating yet</span>'}</div>
-      <div class="ln meta">${band.loc ? `<span class="pr">${esc(band.loc)}${band.home ? ` <small>≈ ${esc(band.home)}</small>` : ''}</span>` : ''}${d != null ? `<span class="ds">${distLabel(d)}${walkMin(d) <= 40 ? ` <small>${metersLabel(Math.round(d / 10) * 10)}</small>` : ''}</span>` : ''}</div>
+      <div class="ln meta">${band.loc ? `<span class="pr">${esc(band.loc)}${band.home ? ` <small>≈ ${esc(band.home)}</small>` : ''}</span>` : ''}${d != null ? `<span class="ds">${distLabel(d)}${tripMin(d).min <= 40 ? ` <small>${metersLabel(Math.round(d / 10) * 10)}</small>` : ''}</span>` : ''}</div>
       ${open ? `<div class="ln oc"><span class="dot ${p.openNow ? 'open' : 'closed'}"></span><span class="${p.openNow ? 'open' : 'closed'}">${esc(open)}</span>${rest ? ` · ${esc(rest)}` : ''}</div>` : ''}
       ${a ? `<div class="aiv"><span class="tag v-${esc(a.verdict)}">AI · ${esc(VERDICT_LABEL[a.verdict] ?? a.verdict)}</span>${ac?.loc ? `<span class="aic">${esc(ac.loc)}${ac.home ? ` ≈ ${esc(ac.home)}` : ''} <small>pp</small></span>` : ''}</div>` : ''}
       ${diet || badges ? `<div class="tags">${diet}${badges}</div>` : ''}
@@ -940,8 +953,8 @@ const COLS: Col[] = [
   { label: '★', k: 'rating', cls: 'num', cell: (p) => (p.rating ? p.rating.toFixed(1) : '–') },
   { label: 'Reviews', k: 'reviews', cls: 'num', cell: (p) => p.reviews.toLocaleString() },
   {
-    label: 'Walk', k: 'near', cls: 'num',
-    cell: (p) => { const d = distOf(p); return d == null ? '–' : walkMin(d) <= 40 ? `${walkMin(d)} min` : metersLabel(d); },
+    get label() { return travel() === 'drive' ? 'Grab' : travel() === 'both' ? 'Time' : 'Walk'; }, k: 'near', cls: 'num',
+    cell: (p) => { const d = distOf(p); if (d == null) return '–'; const t = tripMin(d); return t.min <= 60 ? `${travel() === 'both' ? t.icon + ' ' : ''}${t.min} min` : metersLabel(d); },
   },
   {
     label: 'Price pp', k: 'cheap', cls: 'num',
