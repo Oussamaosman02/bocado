@@ -1,144 +1,319 @@
 ---
-import { loadDoc } from '../../lib/server/docs';
+import { loadDoc, safeImage, type DocPlace } from '../../lib/server/docs';
 import { md, esc } from '../../lib/md';
 
 const doc = await loadDoc(Astro.params.id ?? '');
 if (!doc) return new Response('Document not found', { status: 404 });
 const slides = doc.kind === 'slides';
-const img = (u?: string) => u ?? '';
+const img = (u?: string) => safeImage(u);
+const es = (doc.lang ?? '').toLowerCase().startsWith('es') || (!doc.lang && /\b(de|los|las|restaurantes|desde|cerca)\b/i.test(doc.title));
+const L = es
+  ? { save: 'Guardar como PDF', share: 'Compartir', copied: 'Enlace copiado', route: 'Ruta', pp: 'por persona', guide: 'Guía gastronómica', places: 'lugares', footer: 'Bocado · guía gastronómica', locale: 'es-ES' }
+  : { save: 'Save as PDF', share: 'Share', copied: 'Link copied', route: 'Directions', pp: 'per person', guide: 'Food guide', places: 'places', footer: 'Bocado · food guide', locale: 'en-GB' };
+const date = new Date(doc.createdAt).toLocaleDateString(L.locale, { day: 'numeric', month: 'long', year: 'numeric' });
+const cover = img(doc.cover) ?? doc.sections.flatMap((s) => [s.image, ...(s.places ?? []).map((p) => p.image)]).map(img).find(Boolean);
+const placeCount = doc.sections.reduce((n, s) => n + (s.places?.length ?? 0), 0);
+const pad = (n: number) => String(n).padStart(2, '0');
+
+// Diet badge tone: pork/lard risk = warning, explicit "free/halal/veg" = good, anything else = neutral.
+const dietTone = (d: string) =>
+  /(free|sin\s|no\s+pork|no\s+cerdo|halal|vegan|vegetar|veggie)/i.test(d) ? 'good' : /(pork|cerdo|lard|manteca|bacon|jam[oó]n|chicharr|moo|porc)/i.test(d) ? 'warn' : 'info';
+const tripIcon = (t: string) =>
+  /(car|coche|taxi|grab|drive|bolt|moto|tuk)/i.test(t)
+    ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16h14M6.5 16l1.6-5.2A2 2 0 0 1 10 9.4h4a2 2 0 0 1 1.9 1.4L17.5 16M5 16v2.5M19 16v2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    : '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="13" cy="4.5" r="1.8" fill="currentColor"/><path d="M10.5 21l2-6 2.5 2v4M9 12l2.5-4 3 1.5 1.5 3M12.5 15l-1-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const pin = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="10" r="2.3" fill="currentColor"/></svg>';
+
+/** One place card as escaped HTML (every value goes through esc; URLs are checked). */
+function card(p: DocPlace, n: number): string {
+  const photo = img(p.image);
+  const maps = /^https:\/\//.test(p.mapsUrl ?? '') ? p.mapsUrl! : '';
+  const rank = `<span class="rank">${n}</span>`;
+  const chips = [
+    p.priceLocal && `<span class="chip price">${esc(p.priceLocal)}</span>`,
+    p.priceEur && `<span class="chip eur">${esc(p.priceEur)}</span>`,
+    (p.priceLocal || p.priceEur) && `<span class="pp">${esc(L.pp)}</span>`,
+    !p.priceLocal && !p.priceEur && p.price && `<span class="chip">${esc(p.price)}</span>`,
+  ].filter(Boolean).join('');
+  const trip = [p.time, p.distance].filter(Boolean).map((t) => esc(t!)).join(' · ');
+  return `<article class="pc${photo ? '' : ' no-photo'}">
+    ${photo ? `<div class="pc-photo"><img src="${esc(photo)}" alt="" loading="lazy" referrerpolicy="no-referrer">${rank}</div>` : ''}
+    <div class="pc-body">
+      <div class="pc-head">${photo ? '' : rank}<h3>${esc(p.name)}</h3></div>
+      ${chips || p.diet ? `<div class="chips">${chips}${p.diet ? `<span class="badge ${dietTone(p.diet)}">${esc(p.diet)}</span>` : ''}</div>` : ''}
+      ${p.note ? `<p class="pc-note">${esc(p.note)}</p>` : ''}
+      <div class="pc-foot">
+        ${trip ? `<span class="trip">${tripIcon(p.time ?? '')}${trip}</span>` : '<span></span>'}
+        ${maps ? `<a class="route" href="${esc(maps)}" target="_blank" rel="noopener">${pin}${esc(L.route)}</a>` : ''}
+      </div>
+    </div>
+  </article>`;
+}
+let rankNo = 0;
+const cards = (ps?: DocPlace[]) => (ps ?? []).map((p) => card(p, ++rankNo)).join('');
+// Fixed strings only (never document text) go into the print stylesheet.
+const pageCss = `@page { size: A4; margin: 16mm 14mm 18mm; @bottom-left { content: ${JSON.stringify(L.footer)}; font: 500 8pt Inter, sans-serif; color: #8a7f72; } @bottom-right { content: counter(page) " / " counter(pages); font: 500 8pt Inter, sans-serif; color: #8a7f72; } } @page :first { margin: 0; @bottom-left { content: none; } @bottom-right { content: none; } }`;
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang={es ? 'es' : 'en'}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{doc.title}</title>
     <meta name="description" content={doc.subtitle ?? 'A Bocado food guide'} />
     <meta property="og:title" content={doc.title} />
-    {doc.cover && <meta property="og:image" content={doc.cover} />}
+    {cover && <meta property="og:image" content={cover} />}
     <link rel="icon" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap" />
     <style is:global>
       :root {
-        --bg: #fbf7f1; --ink: #1d1a16; --muted: #6d655b; --card: #fff; --line: #e9e1d6; --accent: #d9480f; --accent-ink: #fff;
+        --bg: #faf6ef; --paper: #fffdf9; --ink: #1c1915; --ink-2: #4a433b; --muted: #857a6d; --line: #eadfd0;
+        --accent: #c2410c; --accent-2: #9a3412; --accent-soft: #fdeee3; --accent-ink: #fff;
+        --good: #2b8a3e; --good-soft: #e8f3ea; --warn: #b45309; --warn-soft: #fdf0dc; --info: #44403c; --info-soft: #f1ebe2;
+        --serif: 'Instrument Serif', 'Iowan Old Style', Georgia, serif;
+        --sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+        --shadow: 0 1px 1px rgb(28 25 21 / 0.04), 0 14px 34px -16px rgb(28 25 21 / 0.22);
         color-scheme: light dark;
       }
       @media (prefers-color-scheme: dark) {
-        :root { --bg: #15130f; --ink: #f3ede4; --muted: #a59a8c; --card: #1f1c17; --line: #332e27; --accent: #ff7a3d; --accent-ink: #1d1a16; }
+        :root {
+          --bg: #12100e; --paper: #1b1815; --ink: #f4efe7; --ink-2: #d3cabd; --muted: #9b9083; --line: #2e2923;
+          --accent: #f08a4b; --accent-2: #f4a06b; --accent-soft: #3a2314; --accent-ink: #1a0f06;
+          --good: #7bc88a; --good-soft: #15241a; --warn: #f0b45e; --warn-soft: #2e2311; --info: #d3cabd; --info-soft: #27231f;
+          --shadow: 0 1px 1px rgb(0 0 0 / 0.4), 0 14px 34px -16px rgb(0 0 0 / 0.6);
+        }
       }
       * { box-sizing: border-box; }
-      body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+      html { -webkit-text-size-adjust: 100%; }
+      body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 var(--sans); }
       a { color: var(--accent); }
-      img { max-width: 100%; border-radius: 14px; display: block; }
-      .bar { position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; justify-content: flex-end; padding: 10px 16px; background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(8px); }
-      .bar button, .bar a { font: inherit; font-size: 14px; padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; text-decoration: none; }
-      .bar .primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-      .brand { margin-right: auto; font-weight: 700; align-self: center; }
-      /* guide */
-      .guide { max-width: 760px; margin: 0 auto; padding: 8px 16px 64px; }
-      .guide header h1 { font-size: clamp(28px, 6vw, 44px); line-height: 1.1; margin: 16px 0 8px; letter-spacing: -0.02em; }
-      .guide header p { color: var(--muted); margin: 0 0 20px; font-size: 18px; }
-      .guide section { margin: 36px 0; break-inside: avoid-page; }
-      .guide h2 { font-size: 24px; margin: 0 0 10px; letter-spacing: -0.01em; }
-      figure { margin: 14px 0; }
-      figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
-      .places { display: grid; gap: 10px; margin-top: 14px; }
-      .pl { border: 1px solid var(--line); background: var(--card); border-radius: 14px; padding: 12px 14px; }
-      .pl b { display: block; }
-      .pl .meta { color: var(--muted); font-size: 14px; }
+      img { max-width: 100%; display: block; }
+      svg { width: 1em; height: 1em; flex: none; }
+
+      /* toolbar (screen only) */
+      .bar { position: sticky; top: 0; z-index: 10; display: flex; gap: 8px; align-items: center; padding: 10px 16px; background: color-mix(in srgb, var(--bg) 82%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+      .bar .brand { margin-right: auto; font: italic 400 24px/1 var(--serif); color: var(--ink); text-decoration: none; display: inline-flex; align-items: baseline; gap: 2px; }
+      .bar .brand i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: inline-block; }
+      .bar button { font: 600 14px/1 var(--sans); padding: 10px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--paper); color: var(--ink); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+      .bar .primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); box-shadow: 0 6px 16px -8px var(--accent); }
+
+      /* cover */
+      .cover { position: relative; min-height: min(84svh, 720px); display: flex; flex-direction: column; justify-content: space-between; color: #fff; background: linear-gradient(150deg, #9a3412, #c2410c 45%, #ea7a32); overflow: hidden; isolation: isolate; }
+      .cover-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: -2; }
+      .cover::after { content: ''; position: absolute; inset: 0; z-index: -1; background: linear-gradient(180deg, rgb(15 10 6 / 0.55) 0%, rgb(15 10 6 / 0.05) 30%, rgb(15 10 6 / 0.25) 55%, rgb(15 10 6 / 0.86) 100%); }
+      .cover-top { display: flex; justify-content: space-between; align-items: center; padding: 22px 20px; font: 600 11px/1 var(--sans); letter-spacing: 0.16em; text-transform: uppercase; }
+      .wordmark { font: italic 400 30px/1 var(--serif); letter-spacing: 0; text-transform: none; display: inline-flex; align-items: baseline; gap: 3px; }
+      .wordmark i { width: 7px; height: 7px; border-radius: 50%; background: #ff9a5c; display: inline-block; }
+      .cover-text { padding: 0 20px 34px; max-width: 760px; }
+      .kicker { display: inline-block; font: 700 11px/1 var(--sans); letter-spacing: 0.18em; text-transform: uppercase; background: var(--accent); color: var(--accent-ink); padding: 7px 10px; border-radius: 4px; margin: 0 0 16px; }
+      .cover h1 { font: 400 clamp(44px, 12.5vw, 92px)/0.95 var(--serif); letter-spacing: -0.025em; margin: 0 0 14px; text-wrap: balance; }
+      .cover .dek { font: 400 clamp(17px, 4.4vw, 22px)/1.4 var(--sans); margin: 0 0 18px; opacity: 0.92; max-width: 34em; text-wrap: pretty; }
+      .cover .meta { font: 600 12px/1 var(--sans); letter-spacing: 0.12em; text-transform: uppercase; opacity: 0.85; margin: 0; display: flex; gap: 10px; align-items: center; }
+      .cover .meta b { width: 22px; height: 1px; background: currentColor; display: inline-block; }
+
+      /* guide body */
+      .guide { max-width: 880px; margin: 0 auto; padding: 8px 16px 72px; }
+      .sec { margin: 44px 0 0; }
+      .sec-head { display: flex; align-items: baseline; gap: 12px; border-bottom: 1px solid var(--line); padding-bottom: 10px; margin-bottom: 16px; }
+      .sec-no { font: 700 12px/1 var(--sans); letter-spacing: 0.14em; color: var(--accent); }
+      .sec h2 { font: 400 clamp(30px, 8vw, 42px)/1.02 var(--serif); letter-spacing: -0.015em; margin: 0; text-wrap: balance; }
+      .prose { color: var(--ink-2); font-size: 16.5px; max-width: 40em; }
+      .prose p { margin: 0 0 10px; }
+      .prose ul, .prose ol { margin: 0 0 10px; padding-left: 1.2em; }
+      .prose li { margin: 3px 0; }
+      .prose li::marker { color: var(--accent); }
+      .prose strong { color: var(--ink); }
+      .sec:first-of-type .prose > p:first-child::first-letter { font: 400 3.4em/0.8 var(--serif); float: left; margin: 6px 8px 0 0; color: var(--accent); }
+      figure { margin: 18px 0; }
+      figure img { width: 100%; border-radius: 14px; aspect-ratio: 16 / 9; object-fit: cover; }
+      figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; font-style: italic; }
+
+      /* place cards */
+      .places { display: grid; gap: 16px; margin-top: 18px; }
+      @media (min-width: 640px) { .places { grid-template-columns: 1fr 1fr; } }
+      .pc { background: var(--paper); border: 1px solid var(--line); border-radius: 18px; overflow: hidden; box-shadow: var(--shadow); display: flex; flex-direction: column; break-inside: avoid; page-break-inside: avoid; }
+      .pc-photo { position: relative; aspect-ratio: 16 / 10; background: var(--info-soft); flex: none; }
+      .pc-photo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+      .rank { font: 400 26px/1 var(--serif); width: 46px; height: 46px; border-radius: 50%; display: inline-grid; place-items: center; background: var(--accent); color: var(--accent-ink); flex: none; padding-top: 2px; }
+      .pc-photo .rank { position: absolute; left: 12px; bottom: -23px; border: 3px solid var(--paper); width: 52px; height: 52px; font-size: 28px; }
+      .pc-body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 10px; flex: 1; }
+      .pc:not(.no-photo) .pc-body { padding-top: 32px; }
+      .pc-head { display: flex; align-items: center; gap: 12px; }
+      .pc h3 { font: 400 26px/1.05 var(--serif); letter-spacing: -0.01em; margin: 0; }
+      .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+      .chip { font: 700 13px/1 var(--sans); padding: 7px 10px; border-radius: 999px; background: var(--info-soft); color: var(--ink); white-space: nowrap; }
+      .chip.price { background: var(--accent); color: var(--accent-ink); }
+      .chip.eur { background: var(--accent-soft); color: var(--accent-2); }
+      .pp { font-size: 12px; color: var(--muted); margin-right: 4px; }
+      .badge { font: 700 11px/1 var(--sans); letter-spacing: 0.04em; text-transform: uppercase; padding: 7px 9px; border-radius: 6px; }
+      .badge.warn { background: var(--warn-soft); color: var(--warn); }
+      .badge.warn::before { content: '⚠ '; }
+      .badge.good { background: var(--good-soft); color: var(--good); }
+      .badge.info { background: var(--info-soft); color: var(--info); }
+      .pc-note { margin: 0; color: var(--ink-2); font-size: 15px; line-height: 1.5; }
+      .pc-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px; }
+      .trip { display: inline-flex; align-items: center; gap: 6px; font: 600 13px/1.2 var(--sans); color: var(--muted); }
+      .trip svg { width: 18px; height: 18px; color: var(--accent); }
+      .route { display: inline-flex; align-items: center; gap: 6px; font: 700 14px/1 var(--sans); padding: 10px 14px; border-radius: 999px; background: var(--ink); color: var(--bg); text-decoration: none; white-space: nowrap; }
+      .route svg { width: 16px; height: 16px; }
+      .colophon { margin: 56px 0 0; padding-top: 18px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; align-items: baseline; color: var(--muted); font-size: 13px; }
+      .colophon .wordmark { color: var(--ink); font-size: 26px; }
+      .colophon .wordmark i { background: var(--accent); }
+
       /* slides */
-      .deck { height: calc(100dvh - 56px); overflow-y: auto; scroll-snap-type: y mandatory; }
-      .slide { min-height: calc(100dvh - 56px); scroll-snap-align: start; display: grid; align-content: center; gap: 18px; padding: 32px max(16px, 6vw); border-bottom: 1px solid var(--line); }
-      .slide h1 { font-size: clamp(34px, 7vw, 64px); line-height: 1.05; margin: 0; letter-spacing: -0.03em; }
-      .slide h2 { font-size: clamp(26px, 5vw, 44px); margin: 0; letter-spacing: -0.02em; }
+      .deck { height: calc(100dvh - 58px); overflow-y: auto; scroll-snap-type: y mandatory; }
+      .slide { min-height: calc(100dvh - 58px); scroll-snap-align: start; display: grid; align-content: center; gap: 18px; padding: 32px max(16px, 6vw); border-bottom: 1px solid var(--line); }
+      .slide h1 { font: 400 clamp(40px, 9vw, 76px)/1 var(--serif); margin: 0; letter-spacing: -0.02em; }
+      .slide h2 { font: 400 clamp(30px, 6vw, 52px)/1.05 var(--serif); margin: 0; letter-spacing: -0.015em; }
       .slide .body { font-size: clamp(17px, 2.4vw, 24px); }
       .slide.has-img { grid-template-columns: 1fr; }
       @media (min-width: 900px) { .slide.has-img { grid-template-columns: 1.1fr 1fr; align-items: center; } }
-      .slide img { max-height: 60vh; object-fit: cover; width: 100%; }
-      .num { color: var(--muted); font-size: 13px; }
+      .slide figure img, .slide > img { max-height: 60vh; object-fit: cover; width: 100%; border-radius: 14px; }
+      .num { color: var(--accent); font: 700 12px/1 var(--sans); letter-spacing: 0.14em; }
+
       @media print {
-        .bar { display: none; }
-        body { background: #fff; color: #000; }
+        :root {
+          --bg: #fff; --paper: #fff; --ink: #1c1915; --ink-2: #4a433b; --muted: #857a6d; --line: #eadfd0;
+          --accent: #c2410c; --accent-2: #9a3412; --accent-soft: #fdeee3; --accent-ink: #fff; --good: #2b8a3e; --good-soft: #e8f3ea; --warn: #b45309; --warn-soft: #fdf0dc; --info: #44403c; --info-soft: #f1ebe2;
+          --shadow: none; color-scheme: light;
+        }
+        * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        html, body { background: #fff; font-size: 10.5pt; }
+        .pc-photo { aspect-ratio: 16 / 9; }
+        .bar { display: none !important; }
+        .cover { height: 296mm; min-height: 0; break-after: page; page-break-after: always; }
+        .cover-top { padding: 16mm 14mm 0; }
+        .cover-text { padding: 0 14mm 20mm; max-width: none; }
+        .cover h1 { font-size: 64pt; }
+        .cover .dek { font-size: 15pt; }
+        .guide { max-width: none; padding: 0; }
+        .sec { margin-top: 0; padding-top: 6mm; }
+        .sec-head, .sec h2 { break-after: avoid; page-break-after: avoid; }
+        .sec h2 { font-size: 28pt; }
+        .prose { font-size: 10.5pt; break-inside: avoid; }
+        figure { break-inside: avoid; }
+        figure img { max-height: 90mm; }
+        .places { grid-template-columns: 1fr 1fr; gap: 5mm; }
+        .pc { border-color: #eadfd0; }
+        .pc h3 { font-size: 18pt; }
+        .pc-note { font-size: 9.5pt; }
+        .route { background: #1c1915; color: #fff; padding: 7px 11px; font-size: 9pt; }
+        .colophon { break-inside: avoid; }
         .deck { height: auto; overflow: visible; }
-        .slide { min-height: auto; height: 100vh; page-break-after: always; border: 0; }
-        @page { margin: 12mm; }
+        .slide { min-height: auto; height: 100vh; break-after: page; page-break-after: always; border: 0; }
       }
     </style>
+    <style is:global set:html={`@media print { ${pageCss} }`} />
   </head>
   <body>
     <div class="bar">
-      <span class="brand">🍜 Bocado</span>
-      <button id="share">Share</button>
-      <button class="primary" onclick="window.print()">Save as PDF</button>
+      <a class="brand" href="/">Bocado<i></i></a>
+      <button id="share" type="button" data-copied={L.copied}>{L.share}</button>
+      <button id="pdf" class="primary" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        {L.save}
+      </button>
     </div>
 
     {
       slides ? (
         <main class="deck">
-          <section class="slide has-img" style={doc.cover ? '' : 'grid-template-columns:1fr'}>
+          <section class="slide has-img" style={cover ? '' : 'grid-template-columns:1fr'}>
             <div>
               <h1>{doc.title}</h1>
               {doc.subtitle && <p class="body">{doc.subtitle}</p>}
             </div>
-            {doc.cover && <img src={img(doc.cover)} alt="" />}
+            {cover && <img src={cover} alt="" referrerpolicy="no-referrer" />}
           </section>
           {doc.sections.map((s, i) => (
-            <section class={`slide ${s.image ? 'has-img' : ''}`}>
+            <section class={`slide ${img(s.image) ? 'has-img' : ''}`}>
               <div>
-                <div class="num">{i + 1} / {doc.sections.length}</div>
+                <div class="num">{pad(i + 1)} / {pad(doc.sections.length)}</div>
                 <h2>{s.heading}</h2>
                 <div class="body" set:html={md(s.body)} />
-                {s.places?.length ? (
-                  <div class="places">
-                    {s.places.map((p) => (
-                      <div class="pl">
-                        <b>{p.mapsUrl ? <a href={p.mapsUrl} target="_blank" rel="noopener">{p.name}</a> : p.name}</b>
-                        <span class="meta">{[p.price, p.note].filter(Boolean).join(' · ')}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
+                {s.places?.length ? <div class="places" set:html={cards(s.places)} /> : null}
               </div>
-              {s.image && <figure><img src={img(s.image)} alt={s.imageCaption ?? ''} loading="lazy" />{s.imageCaption && <figcaption>{s.imageCaption}</figcaption>}</figure>}
+              {img(s.image) && (
+                <figure>
+                  <img src={img(s.image)} alt={s.imageCaption ?? ''} loading="lazy" referrerpolicy="no-referrer" />
+                  {s.imageCaption && <figcaption>{s.imageCaption}</figcaption>}
+                </figure>
+              )}
             </section>
           ))}
         </main>
       ) : (
-        <main class="guide">
-          <header>
-            <h1>{doc.title}</h1>
-            {doc.subtitle && <p>{doc.subtitle}</p>}
-            {doc.cover && <img src={img(doc.cover)} alt="" />}
+        <>
+          <header class="cover">
+            {cover && <img class="cover-img" src={cover} alt="" referrerpolicy="no-referrer" />}
+            <div class="cover-top">
+              <span class="wordmark">Bocado<i></i></span>
+              <span>{L.guide}</span>
+            </div>
+            <div class="cover-text">
+              <p class="kicker">{L.guide}</p>
+              <h1>{doc.title}</h1>
+              {doc.subtitle && <p class="dek">{doc.subtitle}</p>}
+              <p class="meta">
+                <span>{date}</span>
+                {placeCount > 0 && <b />}
+                {placeCount > 0 && <span>{placeCount} {L.places}</span>}
+              </p>
+            </div>
           </header>
-          {doc.sections.map((s) => (
-            <section>
-              <h2>{s.heading}</h2>
-              {s.image && <figure><img src={img(s.image)} alt={s.imageCaption ?? ''} loading="lazy" />{s.imageCaption && <figcaption>{s.imageCaption}</figcaption>}</figure>}
-              <div set:html={md(s.body)} />
-              {s.places?.length ? (
-                <div class="places">
-                  {s.places.map((p) => (
-                    <div class="pl">
-                      <b>{p.mapsUrl ? <a href={p.mapsUrl} target="_blank" rel="noopener">{p.name}</a> : p.name}</b>
-                      <span class="meta">{[p.price, p.note].filter(Boolean).join(' · ')}</span>
-                    </div>
-                  ))}
+          <main class="guide">
+            {doc.sections.map((s, i) => (
+              <section class="sec">
+                <div class="sec-head">
+                  <span class="sec-no">{pad(i + 1)}</span>
+                  <h2>{s.heading}</h2>
                 </div>
-              ) : null}
-            </section>
-          ))}
-          <p class="num">Made with Bocado · {esc(new Date(doc.createdAt).toLocaleDateString('en-GB'))}</p>
-        </main>
+                {s.body && <div class="prose" set:html={md(s.body)} />}
+                {img(s.image) && (
+                  <figure>
+                    <img src={img(s.image)} alt={s.imageCaption ?? ''} loading="lazy" referrerpolicy="no-referrer" />
+                    {s.imageCaption && <figcaption>{s.imageCaption}</figcaption>}
+                  </figure>
+                )}
+                {s.places?.length ? <div class="places" set:html={cards(s.places)} /> : null}
+              </section>
+            ))}
+            <footer class="colophon">
+              <span class="wordmark">Bocado<i></i></span>
+              <span>{date}</span>
+            </footer>
+          </main>
+        </>
       )
     }
     <script>
-      document.getElementById('share')?.addEventListener('click', async () => {
+      const share = document.getElementById('share') as HTMLButtonElement | null;
+      share?.addEventListener('click', async () => {
         const data = { title: document.title, url: location.href };
         if (navigator.share) await navigator.share(data).catch(() => {});
         else {
-          await navigator.clipboard.writeText(location.href);
-          (document.getElementById('share') as HTMLButtonElement).textContent = 'Link copied';
+          await navigator.clipboard.writeText(location.href).catch(() => {});
+          share.textContent = share.dataset.copied ?? 'Link copied';
         }
+      });
+      // Lazy images may not be loaded yet when printing: load them all, then print.
+      const loadAll = () =>
+        Promise.race([
+          Promise.all(
+            [...document.images].map((im) => {
+              im.loading = 'eager';
+              return im.complete ? null : new Promise((r) => { im.addEventListener('load', r, { once: true }); im.addEventListener('error', r, { once: true }); });
+            }),
+          ),
+          new Promise((r) => setTimeout(r, 5000)),
+        ]);
+      addEventListener('beforeprint', () => { for (const im of document.images) im.loading = 'eager'; });
+      document.getElementById('pdf')?.addEventListener('click', async () => {
+        await loadAll();
+        window.print();
       });
       // Arrow keys move between slides.
       const deck = document.querySelector('.deck');

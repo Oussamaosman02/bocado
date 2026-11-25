@@ -11,6 +11,7 @@ import path from 'node:path';
 import { env } from './env';
 import { generateImage } from './images';
 import { saveDoc, safeImage, type DocSection } from './docs';
+import { routeTimes } from './routes';
 import { isMapsLink, resolveMapsLink, readUrl, readFiles, type Attachment } from './web';
 
 export type AgentEvent =
@@ -83,6 +84,11 @@ const TOOLS: ToolDef[] = [
       items: { type: 'object', properties: { url: { type: 'string' }, caption: { type: 'string' } }, required: ['url'] },
     },
   }, ['kind', 'title', 'brief', 'facts']),
+  fn('route_times', 'Real walking and driving distance + time from a hotel, address or place to up to 15 places (OpenStreetMap routing), with Google Maps directions links and a Grab/taxi time. Free, ~2-5 s. With to: [] it only locates the origin (returns its lat/lon, use them for search_places around the hotel).', {
+    from: { type: 'string', description: 'Hotel/place name with its address as the user wrote it (e.g. "Sakura House: 15 ถนนสามล้าน ซอย6 Chiang Mai 50200"), a place_id, or "lat,lon"' },
+    to: { type: 'array', items: { type: 'string' }, description: 'place_ids from search_places/open_link (max 15)' },
+    modes: { type: 'array', items: { type: 'string', enum: ['walk', 'drive'] }, description: 'Default both' },
+  }, ['from', 'to']),
 ];
 
 const STATUS: Record<string, (a: any) => string> = {
@@ -96,6 +102,7 @@ const STATUS: Record<string, (a: any) => string> = {
   place_photos: () => '📷 Fetching real photos…',
   generate_image: (a) => (a.kind === 'infographic' ? '📊 Designing an infographic…' : '🎨 Generating an image…'),
   create_document: (a) => `✍️ Writer agent drafting “${a.title}”…`,
+  route_times: () => '🗺️ Measuring walking & driving times…',
 };
 
 function systemPrompt(i: AgentInput, c: Country, fx: number | null) {
@@ -117,6 +124,7 @@ Accuracy (most important):
 - For follow-up questions about places already analysed, use the facts from earlier turns; call analyze_place again if a detail you need is missing.
 - Respect the diet rules strictly; call out hidden violations (e.g. pork in larb, bacon in salads).
 - When the user asks for a plan, guide, itinerary, PDF or presentation: gather facts first, then call create_document. Use real photos (place_photos) by default; generate_image only if asked or nothing real fits. A budget/day-plan infographic (kind=infographic, exact prices in both currencies) is a great addition to guides.
+- Distances & travel times: when the user gives a hotel/address/place to start from, or asks how far / how long to walk / Grab time, call route_times (from = their text as written, to = the place_ids). Do it BEFORE create_document so guides and PDFs include walking minutes, Grab/taxi minutes and the directions links. Never say distances or travel times can't be checked; if route_times returns an Error, ask for a Google Maps link of the hotel. Rows with source "estimate" are approximate: say "approx.". To find places near the hotel, call route_times with to: [] first and pass its origin lat/lon to search_places.
 - Links: whenever the user pastes a URL (Google Maps short links included), call open_link first. To check a place by name, search_places with its exact name usually returns it as the first result.
 - Attached photos/PDFs arrive already transcribed in the user's message; use them (menus, ingredient lists, screenshots of places).
 - Answer in the user's language, concise, mobile-friendly Markdown: short bullets, bold place names, link Google Maps URLs.
@@ -213,6 +221,13 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         emit({ t: 'image', url: img.url, caption: a.kind === 'infographic' ? 'Infographic' : '' });
         return JSON.stringify({ url: img.url, model: img.model });
       }
+      case 'route_times': {
+        const r = await routeTimes({ from: String(a.from ?? ''), to: Array.isArray(a.to) ? a.to.map(String) : [], modes: a.modes, near: { lat: input.lat, lon: input.lon }, cc: input.cc });
+        const o = r.origin;
+        ctx.push(`origin ${o.name} @${o.lat.toFixed(5)},${o.lon.toFixed(5)}`);
+        r.rows.forEach((x) => x.name && ctx.push(`${x.name}=${x.place_id} [from ${o.name.slice(0, 40)}: ${x.walk ? `walk ${x.walk.km} km ${x.walk.min} min` : ''}${x.drive ? `; ${x.drive.grab}` : ''}${x.walk?.source === 'estimate' || x.drive?.source === 'estimate' ? ' (approx.)' : ''}]`));
+        return JSON.stringify({ origin: { name: o.name, address: o.address, lat: o.lat, lon: o.lon, located_by: o.how }, routes: r.rows, note: 'km/min are by road (walk = on foot). "Grab/taxi" adds typical city traffic to the free-flow drive time. source "estimate" = OSM routing was down, straight-line estimate.' });
+      }
       case 'create_document': {
         const doc = await writeDocument(a);
         cost += doc.cost;
@@ -283,22 +298,64 @@ async function writeDocument(a: { kind: 'guide' | 'slides'; title: string; brief
     messages: [
       {
         role: 'system',
-        content: `You are a travel writer producing a ${a.kind === 'slides' ? 'slide deck (one section = one slide: short heading, 3-5 punchy bullets)' : 'printable guide (sections with short paragraphs and bullets)'}.
-Use ONLY the facts given; never invent places, prices or hours. Markdown allowed in "body": **bold**, *italic*, bullet lists, [links](https://...). No HTML.
-Available images (use each at most once, as "image" on the most relevant section, or as cover): ${JSON.stringify(images)}
-Return JSON {"subtitle": string, "cover": string|null, "sections": [{"heading": string, "body": string, "image": string|null, "imageCaption": string|null, "places": [{"name": string, "mapsUrl": string|null, "price": string|null, "note": string|null}]}]}`,
+        content: `You are a travel-magazine editor producing a ${a.kind === 'slides' ? 'slide deck (one section = one slide: short heading, 3-5 punchy bullets)' : 'printable, magazine-style guide: one short intro section, then sections of place cards (one card per place), optionally one closing tips section'}.
+Use ONLY the facts given; never invent places, prices, distances or hours. Write in the language of the brief/title. Markdown allowed in "body": **bold**, *italic*, bullet lists, [links](https://...). No HTML.
+Be concise: section body max 50 words (max 3 bullets); don't repeat in the body what the place cards already say. Card "note": one sentence, max 20 words (what to order / why go).
+Every place card MUST have a price per person: "priceMin"/"priceMax" as plain numbers in the LOCAL currency from the facts (same number twice if single price; convert from the home currency only if that is all the facts give), and "currency" as its ISO code (e.g. "THB"). The euro price is computed by the server, don't write it. Only if the facts have no price at all: numbers null and "price" a short text like "Price not checked".
+"diet": short badge text if the facts say it — e.g. "Contains pork", "Pork-free", "Halal", "Veggie options" (in the document language) — else null. Flag any pork/lard risk.
+"distance" (e.g. "650 m") and "time" (e.g. "8 min walk", "5 min by car"): only when the facts give them, else null.
+Available images (use each at most once: as a place card "image" for that place's own photo, as a section "image", or as "cover" — pick the most appetising for the cover): ${JSON.stringify(images)}
+Return JSON {"lang": string (ISO 639-1), "subtitle": string (max 18 words), "cover": string|null, "sections": [{"heading": string, "body": string, "image": string|null, "imageCaption": string|null, "places": [{"name": string, "mapsUrl": string|null, "priceMin": number|null, "priceMax": number|null, "currency": string|null, "price": string|null, "diet": string|null, "note": string|null, "image": string|null, "distance": string|null, "time": string|null}]}]}`,
       },
       { role: 'user', content: `Title: ${a.title}\nBrief: ${a.brief}\nFacts:\n${a.facts}` },
     ],
   });
-  const sections: DocSection[] = (data.sections ?? []).slice(0, 30).map((s: any) => ({
-    heading: String(s.heading ?? ''),
-    body: String(s.body ?? ''),
-    image: safeImage(s.image ?? undefined),
-    imageCaption: s.imageCaption ?? undefined,
-    places: Array.isArray(s.places) ? s.places.slice(0, 12).map((p: any) => ({ name: String(p.name ?? ''), mapsUrl: /^https:\/\//.test(p.mapsUrl ?? '') ? p.mapsUrl : undefined, price: p.price ?? undefined, note: p.note ?? undefined })) : [],
-  }));
-  const doc = await saveDoc({ kind: a.kind, title: a.title, subtitle: data.subtitle, cover: safeImage(data.cover ?? undefined), sections });
+  const SYM: Record<string, string> = { THB: '฿', EUR: '€', USD: '$', GBP: '£', JPY: '¥', CNY: '¥', VND: '₫', KRW: '₩', INR: '₹', PHP: '₱', LAK: '₭', KHR: '៛', MYR: 'RM ', IDR: 'Rp ', SGD: 'S$' };
+  const str = (v: unknown, max = 200) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined);
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : typeof v === 'string' && /^\d+(\.\d+)?$/.test(v.trim()) ? +v : undefined);
+  const amount = (n: number, eur: boolean) => (eur && n < 10 ? n.toFixed(2).replace(/\.00$/, '') : Math.round(n).toLocaleString('en-US'));
+  const range = (lo: number, hi: number, sym: string, eur: boolean) => (Math.abs(hi - lo) < (eur ? 0.05 : 0.5) ? `${sym}${amount(lo, eur)}` : `${sym}${amount(lo, eur)}–${amount(hi, eur)}`);
+  const place = async (p: any) => {
+    let lo = num(p.priceMin);
+    let hi = num(p.priceMax);
+    if (lo == null) lo = hi;
+    if (hi == null) hi = lo;
+    if (lo != null && hi != null && hi < lo) [lo, hi] = [hi, lo];
+    const cur = (str(p.currency, 3) ?? '').toUpperCase();
+    let priceLocal: string | undefined;
+    let priceEur: string | undefined;
+    if (lo != null && hi != null && /^[A-Z]{3}$/.test(cur)) {
+      priceLocal = cur === 'EUR' ? undefined : range(lo, hi, SYM[cur] ?? `${cur} `, false);
+      try {
+        priceEur = cur === 'EUR' ? range(lo, hi, '€', true) : range(await convert(lo, cur, 'EUR'), await convert(hi, cur, 'EUR'), '€', true);
+      } catch {
+        /* unknown currency or rates down: local price only */
+      }
+    }
+    return {
+      name: String(p.name ?? ''),
+      mapsUrl: /^https:\/\//.test(p.mapsUrl ?? '') ? p.mapsUrl : undefined,
+      price: priceLocal || priceEur ? undefined : str(p.price, 60),
+      priceLocal,
+      priceEur,
+      diet: str(p.diet, 40),
+      note: str(p.note, 240),
+      image: safeImage(str(p.image, 2000)),
+      distance: str(p.distance, 30),
+      time: str(p.time, 40),
+    };
+  };
+  const sections: DocSection[] = await Promise.all(
+    (data.sections ?? []).slice(0, 30).map(async (s: any) => ({
+      heading: String(s.heading ?? ''),
+      body: String(s.body ?? ''),
+      image: safeImage(s.image ?? undefined),
+      imageCaption: s.imageCaption ?? undefined,
+      places: Array.isArray(s.places) ? await Promise.all(s.places.slice(0, 12).map(place)) : [],
+    })),
+  );
+  const firstPlaceImage = sections.flatMap((s) => [s.image, ...(s.places ?? []).map((p) => p.image)]).find(Boolean);
+  const doc = await saveDoc({ kind: a.kind, title: a.title, subtitle: str(data.subtitle, 200), lang: str(data.lang, 5)?.toLowerCase(), cover: safeImage(data.cover ?? undefined) ?? firstPlaceImage, sections });
   return { id: doc.id, cost };
 }
 

@@ -863,37 +863,161 @@ const BADGE: Record<string, [string, string]> = {
   local: ['local', "Locals' pick"], zh: ['zh', '中文 pick'], 'hidden-gem': ['gem', '💎 Hidden gem'], 'few-reviews': ['few', 'Few reviews'],
 };
 
+/** Google price band in local money and home money: { loc: '฿150–300', home: '€4–8' } (either may be ''). */
+function priceBand(p: Place): { loc: string; home: string } {
+  if (p.priceMin == null) return { loc: p.price ?? '', home: '' };
+  const lc = localCurrency();
+  const hc = prefs.homeCurrency;
+  const hasMax = p.priceMax != null && p.priceMax !== p.priceMin;
+  const loc = `${money(p.priceMin, lc)}${hasMax ? `–${money(p.priceMax!, lc).replace(/^[^\d]+/, '')}` : '+'}`;
+  // A Google band is rough: whole units of home money read better than €2.69–5.38.
+  const round = (x: number | null) => (x == null ? null : x >= 1 ? Math.round(x) : x);
+  const hMin = round(toHome(p.priceMin));
+  const hMax = hasMax ? round(toHome(p.priceMax!)) : null;
+  const home = lc === hc || hMin == null ? '' : `${money(hMin, hc)}${hMax != null ? `–${money(hMax, hc).replace(/^[^\d]+/, '')}` : '+'}`;
+  return { loc, home };
+}
+/** AI-estimated cost per person in local + home money. */
+function aiCost(a: Analysis): { loc: string; home: string } {
+  if (!a.cost?.typical) return { loc: '', home: '' };
+  const h = toHome(a.cost.typical, a.currency);
+  return { loc: `~${money(a.cost.typical, a.currency)}`, home: h != null && a.currency !== prefs.homeCurrency ? money(h, prefs.homeCurrency) : '' };
+}
+const VERDICT_LABEL: Record<string, string> = { 'must-go': 'Must-go', good: 'Good', ok: 'OK', skip: 'Skip' };
+const clockLabel = (m: number) => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+
 function rowEl(p: Place, i?: number): HTMLElement {
   const li = document.createElement('li');
   li.className = 'row';
   const a = analyses[p.id];
   const d = distOf(p);
-  const lc = localCurrency();
-  const rangeLocal = p.priceMin != null ? `${money(p.priceMin, lc)}${p.priceMax && p.priceMax !== p.priceMin ? `–${money(p.priceMax, lc)}` : '+'}` : '';
-  const homeMin = p.priceMin != null ? toHome(p.priceMin) : null;
-  const pp = a?.cost.typical ? `~${money(toHome(a.cost.typical, a.currency), prefs.homeCurrency)} pp` : rangeLocal ? `${rangeLocal}${lc !== prefs.homeCurrency && homeMin != null ? ` (≈${money(homeMin, prefs.homeCurrency)}+)` : ''}` : '';
+  const band = priceBand(p);
   const open = p.openState ? p.openState.split('·')[0].trim() : '';
   const rest = p.openState.includes('·') ? p.openState.split('·').slice(1).join('·').trim() : '';
+  // Bayesian score drops well below the stars when few reviews back them: say so instead of hiding it.
+  const adj = p.rating && p.score && p.rating - p.score >= 0.15 ? `<span class="adj" title="Adjusted for how few reviews back the rating">≈${p.score.toFixed(1)} adj.</span>` : '';
+  const ac = a ? aiCost(a) : null;
+  const diet = a && prefs.diet.length ? `<span class="tag ${a.diet.fits === 'yes' ? 'gem' : a.diet.fits === 'no' ? 'zh' : 'few'}">${a.diet.fits === 'yes' ? 'Diet ✓' : a.diet.fits === 'no' ? 'Diet ✗' : 'Diet ~'}</span>` : '';
+  const badges = p.badges.map((b) => (BADGE[b] ? `<span class="tag ${BADGE[b][0]}">${BADGE[b][1]}</span>` : '')).join('');
   li.innerHTML = `
-    ${p.thumbnail ? `<img class="ph" src="${esc(p.thumbnail)}" alt="" loading="lazy">` : '<div class="ph empty">🍽️</div>'}
-    <div class="bd">
-      <h3>${i != null ? `<span class="rank">${i + 1}.</span>` : ''}${esc(p.name)}</h3>
-      <div class="ln">${p.rating ? `<b>${p.rating.toFixed(1)}</b> <span class="star">★</span> (${p.reviews.toLocaleString()})` : 'No rating'}${d != null ? ` · ${distLabel(d)}` : ''}</div>
-      <div class="ln">${esc(p.cuisine ?? p.type)}${pp ? ` · ${esc(pp)}` : ''}</div>
-      ${open ? `<div class="ln"><span class="${p.openNow ? 'open' : 'closed'}">${esc(open)}</span>${rest ? ` · ${esc(rest)}` : ''}</div>` : ''}
-      <div class="tags">${a ? `<span class="tag v-${a.verdict}">AI: ${esc(a.verdict.replace('-', ' '))}</span>` : ''}${a && prefs.diet.length ? `<span class="tag ${a.diet.fits === 'yes' ? 'gem' : a.diet.fits === 'no' ? 'zh' : 'few'}">${a.diet.fits === 'yes' ? 'Diet ✓' : a.diet.fits === 'no' ? 'Diet ✗' : 'Diet ~'}</span>` : ''}${p.badges.map((b) => (BADGE[b] ? `<span class="tag ${BADGE[b][0]}">${BADGE[b][1]}</span>` : '')).join('')}</div>
+    <div class="thumb">
+      ${p.thumbnail ? `<img class="ph" src="${esc(p.thumbnail)}" alt="" loading="lazy">` : '<div class="ph empty">🍽️</div>'}
+      <button class="heart${saved[p.id] ? ' on' : ''}" aria-label="${saved[p.id] ? 'Unsave' : 'Save'}" aria-pressed="${saved[p.id] ? 'true' : 'false'}">${ICON.heart}</button>
     </div>
-    <button class="heart${saved[p.id] ? ' on' : ''}" aria-label="Save">${ICON.heart}</button>`;
+    <div class="bd">
+      <h3>${i != null ? `<span class="rank">${i + 1}</span>` : ''}${esc(p.name)}</h3>
+      <div class="ln cu">${esc(p.cuisine || p.type || 'Restaurant')}</div>
+      <div class="ln rt">${p.rating ? `<b>${p.rating.toFixed(1)}</b><span class="star">★</span><span class="rc">(${p.reviews.toLocaleString()})</span>${adj}` : '<span class="rc">No rating yet</span>'}</div>
+      <div class="ln meta">${band.loc ? `<span class="pr">${esc(band.loc)}${band.home ? ` <small>≈ ${esc(band.home)}</small>` : ''}</span>` : ''}${d != null ? `<span class="ds">${distLabel(d)}${walkMin(d) <= 40 ? ` <small>${metersLabel(Math.round(d / 10) * 10)}</small>` : ''}</span>` : ''}</div>
+      ${open ? `<div class="ln oc"><span class="dot ${p.openNow ? 'open' : 'closed'}"></span><span class="${p.openNow ? 'open' : 'closed'}">${esc(open)}</span>${rest ? ` · ${esc(rest)}` : ''}</div>` : ''}
+      ${a ? `<div class="aiv"><span class="tag v-${esc(a.verdict)}">AI · ${esc(VERDICT_LABEL[a.verdict] ?? a.verdict)}</span>${ac?.loc ? `<span class="aic">${esc(ac.loc)}${ac.home ? ` ≈ ${esc(ac.home)}` : ''} <small>pp</small></span>` : ''}</div>` : ''}
+      ${diet || badges ? `<div class="tags">${diet}${badges}</div>` : ''}
+    </div>`;
   li.onclick = (e) => {
     if ((e.target as HTMLElement).closest('.heart')) {
       e.stopPropagation();
       toggleSave(p);
-      (li.querySelector('.heart') as HTMLElement).classList.toggle('on', !!saved[p.id]);
+      const h = li.querySelector('.heart') as HTMLElement;
+      h.classList.toggle('on', !!saved[p.id]);
+      h.setAttribute('aria-pressed', saved[p.id] ? 'true' : 'false');
+      h.setAttribute('aria-label', saved[p.id] ? 'Unsave' : 'Save');
       return;
     }
     openPlace(p);
   };
   return li;
+}
+
+/* ---- table view: same list, same sort keys, one row per place ---- */
+let listView: 'list' | 'table' = store.get<'list' | 'table'>('listView', 'list') === 'table' ? 'table' : 'list';
+type Col = { label: string; k: SortKey | null; cls?: string; cell: (p: Place, i: number) => string };
+const COLS: Col[] = [
+  {
+    label: 'Place', k: null, cls: 'nm',
+    cell: (p, i) => `<span class="rk">${i + 1}</span><span class="nmx"><b>${esc(p.name)}${saved[p.id] ? ' <span class="sv" aria-label="Saved">♥</span>' : ''}</b><small>${esc(p.cuisine || p.type || '')}</small></span>`,
+  },
+  { label: 'Score', k: 'smart', cls: 'num', cell: (p) => (p.score ? p.score.toFixed(2) : '–') },
+  { label: '★', k: 'rating', cls: 'num', cell: (p) => (p.rating ? p.rating.toFixed(1) : '–') },
+  { label: 'Reviews', k: 'reviews', cls: 'num', cell: (p) => p.reviews.toLocaleString() },
+  {
+    label: 'Walk', k: 'near', cls: 'num',
+    cell: (p) => { const d = distOf(p); return d == null ? '–' : walkMin(d) <= 40 ? `${walkMin(d)} min` : metersLabel(d); },
+  },
+  {
+    label: 'Price pp', k: 'cheap', cls: 'num',
+    cell: (p) => {
+      const a = analyses[p.id];
+      const ac = a ? aiCost(a) : null;
+      if (ac?.loc) return `${esc(ac.loc)}${ac.home ? `<small>≈ ${esc(ac.home)}</small>` : ''}`;
+      const b = priceBand(p);
+      return b.loc ? `${esc(b.loc)}${b.home ? `<small>≈ ${esc(b.home)}</small>` : ''}` : '–';
+    },
+  },
+  { label: 'AI', k: 'ai', cell: (p) => { const a = analyses[p.id]; return a ? `<span class="tag v-${esc(a.verdict)}">${esc(VERDICT_LABEL[a.verdict] ?? a.verdict)}</span>` : '<span class="mu">–</span>'; } },
+  {
+    label: 'Closes', k: 'closes', cls: 'num',
+    cell: (p) => { const c = closesAt(p); return `<span class="${p.openNow ? 'open' : p.openNow === false ? 'closed' : ''}">${c == null ? '–' : c < 0 ? 'Closed' : clockLabel(c)}</span>`; },
+  },
+  { label: 'Trust', k: 'trust', cls: 'num', cell: (p) => (analyses[p.id]?.trust.score != null ? String(analyses[p.id].trust.score) : '–') },
+  {
+    label: 'Local', k: 'local',
+    cell: (p) => [p.badges.includes('local') ? '<span class="tag local">Local</span>' : '', p.badges.includes('zh') ? '<span class="tag zh">中文</span>' : '', p.badges.includes('hidden-gem') ? '<span class="tag gem">💎</span>' : '', p.badges.includes('few-reviews') ? '<span class="tag few">Few</span>' : ''].join('') || '<span class="mu">–</span>',
+  },
+];
+
+function renderTable(list: Place[]) {
+  const wrap = $('resultsTable');
+  const s = SORTS.find((x) => x.k === filters.sort)!;
+  const dir = filters.sortDir ?? s.dir;
+  const head = COLS.map((c) => {
+    const on = c.k != null && c.k === filters.sort;
+    const aria = on ? ` aria-sort="${dir === 'asc' ? 'ascending' : 'descending'}"` : '';
+    const inner = c.k ? `<button type="button" data-k="${c.k}">${esc(c.label)}<i class="ar" aria-hidden="true">${on ? (dir === 'asc' ? '▲' : '▼') : '↕'}</i></button>` : esc(c.label);
+    return `<th scope="col" class="${c.cls ?? ''}${on ? ' on' : ''}"${aria}>${inner}</th>`;
+  }).join('');
+  const rows = list.slice(0, 60).map((p, i) => `<tr data-i="${i}" tabindex="0">${COLS.map((c) => `<td class="${c.cls ?? ''}">${c.cell(p, i)}</td>`).join('')}</tr>`).join('');
+  wrap.innerHTML = `<table class="tbl"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+  const shown = list.slice(0, 60);
+  wrap.onclick = (e) => {
+    const t = e.target as HTMLElement;
+    const btn = t.closest('th button') as HTMLElement | null;
+    if (btn) {
+      const k = btn.dataset.k as SortKey;
+      const def = SORTS.find((x) => x.k === k)!.dir;
+      if (filters.sort === k) {
+        const cur = filters.sortDir ?? def;
+        const next = cur === 'asc' ? 'desc' : 'asc';
+        filters = { ...filters, sortDir: next === def ? null : next };
+      } else filters = { ...filters, sort: k, sortDir: null };
+      saveFilters();
+      return;
+    }
+    const tr = t.closest('tbody tr') as HTMLElement | null;
+    if (tr) openPlace(shown[Number(tr.dataset.i)]);
+  };
+  wrap.onkeydown = (e) => {
+    const tr = (e.target as HTMLElement).closest('tbody tr') as HTMLElement | null;
+    if (tr && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openPlace(shown[Number(tr.dataset.i)]); }
+  };
+}
+
+function paintListView() {
+  for (const b of document.querySelectorAll<HTMLElement>('#viewSeg button')) {
+    const on = b.dataset.lv === listView;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  $('results').hidden = listView !== 'list';
+  $('resultsTable').hidden = listView !== 'table';
+}
+function setupListView() {
+  for (const b of document.querySelectorAll<HTMLElement>('#viewSeg button')) {
+    b.onclick = () => {
+      listView = b.dataset.lv === 'table' ? 'table' : 'list';
+      store.set('listView', listView);
+      renderResults();
+    };
+  }
 }
 
 function toggleSave(p: Place) {
@@ -907,7 +1031,13 @@ function renderResults() {
   const ul = $('results');
   ul.innerHTML = '';
   const list = applyFilters(places);
-  list.slice(0, 60).forEach((p, i) => ul.append(rowEl(p, i)));
+  if (listView === 'table') renderTable(list);
+  else {
+    $('resultsTable').innerHTML = '';
+    list.slice(0, 60).forEach((p, i) => ul.append(rowEl(p, i)));
+  }
+  paintListView();
+  $('resultsTable').hidden ||= !list.length;
   $('bulk').hidden = !places.length;
   $('resultCount').textContent = places.length ? `${list.length} of ${places.length} places` : '';
   if (places.length && !list.length) setStatus('Nothing passes your filters. Open Filters and loosen one.', true);
@@ -1325,9 +1455,31 @@ function renderChat(focus: 'answer' | 'bottom' | 'none' = 'bottom') {
   chatHistory = convs.find((x) => x.id === convId)?.turns ?? [];
   (c.querySelector('.hello') as HTMLElement).hidden = chatHistory.length > 0;
   paintChatTop();
-  for (const t of chatHistory) {
-    if (t.role === 'user') bubble('user', filesHtml(t.files) + linkify(esc(t.content)));
-    else bubble('bot', (t.extras ?? '') + md(t.content));
+  const busy = busyConvs.has(convId);
+  if (rewind && rewind.conv !== convId) rewind = null;
+  chatHistory.forEach((t, i) => {
+    if (t.role !== 'user') return void bubble('bot', (t.extras ?? '') + md(t.content));
+    const b = bubble('user', filesHtml(t.files) + linkify(esc(t.content)));
+    b.dataset.i = String(i);
+    b.classList.add('rw-able');
+    if (editing?.conv === convId && editing.i === i) b.classList.add('rw-editing');
+    if (rewind?.i === i) b.after(rewindMenu(i, busy));
+  });
+  // a running answer keeps its own card + streaming bubble: put them back when this chat is shown again
+  const run = runs.get(convId);
+  if (run) {
+    const live = run.live();
+    if (live) $('chat').append(live);
+    $('chat').append(run.work);
+  }
+  for (const q of queues.get(convId) ?? []) {
+    const b = bubble('user', filesHtml(q.files) + linkify(esc(q.text)));
+    b.classList.add('queued');
+    b.insertAdjacentHTML('beforeend', `<div class="q-note"><span>Queued — will be answered next</span><button type="button" class="q-x" data-q="${q.id}" aria-label="Cancel this message">✕</button></div>`);
+  }
+  if (editing?.conv === convId) {
+    const n = bubble('step', `Editing a message: send to replace it and everything after it. <button type="button" class="rw-link" data-rw="edit-cancel">Cancel</button>`);
+    n.classList.add('rw-editnote');
   }
   const msgs = c.querySelectorAll('.msg');
   const last = msgs[msgs.length - 1] ?? null;
@@ -1337,6 +1489,63 @@ function renderChat(focus: 'answer' | 'bottom' | 'none' = 'bottom') {
 }
 /* ------------------------------------------------------------ conversations */
 const busyConvs = new Set<string>();
+/* chat queue & rewind: one answer at a time per chat; later messages wait in a queue (kept in memory) */
+type Queued = { id: string; text: string; files: Pending[] };
+const queues = new Map<string, Queued[]>();
+const runs = new Map<string, { work: HTMLElement; live: () => HTMLElement | null }>();
+let rewind: { conv: string; i: number; confirm?: boolean } | null = null;
+let editing: { conv: string; i: number } | null = null;
+function rewindMenu(i: number, busy: boolean) {
+  const m = document.createElement('div');
+  m.className = 'msg rw-menu';
+  const after = chatHistory.length - (i + 2);
+  if (busy) m.innerHTML = `<span class="small">Wait for the answer to finish (or stop it) to go back.</span>`;
+  else if (rewind?.confirm)
+    m.innerHTML = `<span>Remove the ${after} message${after === 1 ? '' : 's'} after this answer? This can't be undone.</span><span class="rw-act"><button type="button" data-rw="back-yes" class="danger">Go back</button><button type="button" data-rw="back-no">Keep</button></span>`;
+  else
+    m.innerHTML = `<span class="rw-act"><button type="button" data-rw="edit">${ICON_EDIT} Edit &amp; resend</button>${after > 0 ? `<button type="button" data-rw="back">↩ Go back here</button>` : ''}</span>`;
+  return m;
+}
+function onChatTap(e: MouseEvent) {
+  const t = e.target as HTMLElement;
+  const qx = t.closest<HTMLButtonElement>('.q-x');
+  if (qx) {
+    const list = queues.get(convId) ?? [];
+    queues.set(convId, list.filter((q) => q.id !== qx.dataset.q));
+    return renderChat('none');
+  }
+  const act = t.closest<HTMLButtonElement>('button[data-rw]')?.dataset.rw;
+  if (act) {
+    const c = convs.find((x) => x.id === convId);
+    if (act === 'edit-cancel') { editing = null; return renderChat('none'); }
+    if (!c || !rewind || busyConvs.has(c.id)) return;
+    const i = rewind.i;
+    if (act === 'edit') {
+      editing = { conv: c.id, i };
+      rewind = null;
+      askInput.value = c.turns[i]?.content ?? '';
+      askInput.dispatchEvent(new Event('input'));
+      askInput.focus();
+      return renderChat('none');
+    }
+    if (act === 'back') rewind.confirm = true;
+    if (act === 'back-no') rewind = null;
+    if (act === 'back-yes') {
+      c.turns.splice(i + 2);
+      c.updated = Date.now();
+      rewind = null;
+      if (editing?.conv === c.id && editing.i > i) editing = null;
+      saveConvs();
+      return renderChat('bottom');
+    }
+    return renderChat('none');
+  }
+  const ub = t.closest<HTMLElement>('.msg.user.rw-able');
+  if (!ub || t.closest('a')) return;
+  const i = +ub.dataset.i!;
+  rewind = rewind?.i === i && rewind.conv === convId ? null : { conv: convId, i };
+  renderChat('none');
+}
 function saveConvs() {
   convs.sort((a, b) => b.updated - a.updated);
   if (convs.length > 80) convs = convs.slice(0, 80);
@@ -1365,14 +1574,11 @@ function paintChatTop() {
 function openConv(id: string) {
   convId = id;
   store.set('chatId', convId);
-  renderChat();
-  const c = convs.find((x) => x.id === id);
-  if (c && busyConvs.has(id)) {
-    const b = bubble('step', '<span class="spinner"></span> Still answering here… it will appear when ready.');
-    b.classList.add('busy-note');
-  }
+  editing = null;
+  renderChat(); // a running answer's card comes back with it (see runs)
 }
 function newChat() {
+  editing = null;
   convId = '';
   store.set('chatId', '');
   renderChat();
@@ -1444,6 +1650,7 @@ function trackAskbar() {
   new ResizeObserver(() => document.documentElement.style.setProperty('--askbar-h', `${Math.ceil(bar.getBoundingClientRect().height)}px`)).observe(bar);
 }
 function setupConvs() {
+  $('chat').addEventListener('click', onChatTap);
   $('chatsBtn').onclick = () => { convQuery = ''; ($('convSearch') as HTMLInputElement).value = ''; confirmDel = ''; renaming = ''; paintConvs(); openDialog('chatsDlg'); };
   $('newChatBtn').onclick = newChat;
   $('convNew').onclick = () => { closeDialog('chatsDlg'); newChat(); };
@@ -1471,6 +1678,7 @@ function setupConvs() {
       case 'del-no': confirmDel = ''; break;
       case 'del-yes':
         convs = convs.filter((x) => x.id !== id);
+        queues.delete(id);
         confirmDel = '';
         if (convId === id) { convId = ''; renderChat(); }
         break;
@@ -1544,7 +1752,7 @@ function expectedMs() {
   const s = [...xs].sort((a, b) => a - b);
   return Math.min(120_000, Math.max(12_000, s[Math.ceil(0.75 * s.length) - 1] * 1.1));
 }
-function workCard() {
+function workCard(onStop?: () => void) {
   const el = document.createElement('div');
   el.className = 'msg work';
   el.setAttribute('role', 'status');
@@ -1558,8 +1766,10 @@ function workCard() {
   let now = 'Thinking';
   let writingNow = false;
   const clean = (t: string) => t.replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, '').replace(/…$/, '');
-  el.innerHTML = `<div class="ld-head"></div><ol class="ld-steps"></ol><div class="ld-bar"><span></span></div><div class="ld-meta"><span></span><span></span></div><div class="ld-found" hidden></div>`;
-  const [head, list, bar, meta, foundBox] = [...el.children] as HTMLElement[];
+  el.innerHTML = `<div class="ld-head"></div><ol class="ld-steps"></ol><div class="ld-bar"><span></span></div><div class="ld-meta"><span></span><span></span></div><div class="ld-found" hidden></div><div class="ld-stoprow"><button type="button" class="ld-stop">■ Stop</button></div>`;
+  const [head, list, bar, meta, foundBox, stopRow] = [...el.children] as HTMLElement[];
+  (stopRow.firstElementChild as HTMLButtonElement).onclick = () => onStop?.();
+  stopRow.hidden = !onStop;
   const paintSteps = () => {
     head.innerHTML = `${loaderHtml(writingNow ? 'pen' : look)}<span class="ld-now"><span class="ld-shimmer">${esc(writingNow ? 'Writing the answer' : now)}…</span></span>`;
     const ticked = steps.slice(0, writingNow ? steps.length : -1);
@@ -1581,7 +1791,7 @@ function workCard() {
     el,
     step(text: string) {
       writingNow = false;
-      el.hidden = false;
+      el.classList.remove('writing');
       const c = clean(text);
       const last = steps.at(-1);
       if (last?.text === c) last.n++;
@@ -1597,7 +1807,7 @@ function workCard() {
     writing() {
       if (writingNow) return;
       writingNow = true;
-      el.hidden = true; // the answer itself is now appearing below
+      el.classList.add('writing'); // the answer itself is now streaming above: only the Stop button stays
     },
     stop() {
       clearInterval(iv);
@@ -1618,31 +1828,52 @@ async function ask(text: string) {
   pending = [];
   paintPending();
   const conv = ensureConv(text);
+  // Edit & resend: drop the edited message and everything after it, then ask again (not while answering)
+  if (editing?.conv === conv.id && !busyConvs.has(conv.id)) conv.turns.splice(editing.i);
+  editing = null;
+  rewind = null;
+  // one answer at a time per chat: a message sent meanwhile waits its turn, so turns stay user/assistant/user…
+  if (busyConvs.has(conv.id)) {
+    queues.set(conv.id, [...(queues.get(conv.id) ?? []), { id: newId(), text, files }]);
+    saveConvs();
+    return renderChat('bottom');
+  }
+  return answer(conv, text, files);
+}
+async function answer(conv: Conv, text: string, files: Pending[]) {
+  const here = loc;
+  if (!here) return;
   const turns = conv.turns;
-  chatHistory = turns;
+  if (convId === conv.id) chatHistory = turns;
   busyConvs.add(conv.id);
   saveConvs();
-  chatHistory.push({ role: 'user', content: text, files: files.map(({ kind, name, thumb }) => ({ kind, name, thumb })) });
-  renderChat();
-  const work = workCard();
+  turns.push({ role: 'user', content: text, files: files.map(({ kind, name, thumb }) => ({ kind, name, thumb })) });
+  let stopped = false;
+  const work = workCard(() => { stopped = true; ctrl.abort(); });
   const step = work.el;
   let extras = '';
   // Live answer bubble (text streams in) + a watchdog so a stuck connection never spins forever.
   let live = null as HTMLElement | null;
   let liveText = '';
   let paintQueued = false;
+  let finished = false;
   const paintLive = () => {
     paintQueued = false;
+    if (finished) return; // a frame that lands after the answer was saved must not add a stray bubble
     const follow = nearBottom();
     if (!live) {
       live = bubble('bot', '');
-      step.after(live);
+      if (step.isConnected) step.before(live);
+      else live.remove(); // this chat is not on screen: keep it off-DOM until it is shown again
     }
     live.innerHTML = extras + md(liveText);
     if (follow) live.scrollIntoView({ block: 'end' });
   };
   let lastEvent = Date.now();
   const ctrl = new AbortController();
+  runs.set(conv.id, { work: step, live: () => live });
+  if (convId === conv.id) renderChat();
+  else step.remove();
   const tick = setInterval(() => {
     if (Date.now() - lastEvent > 100_000) ctrl.abort();
   }, 2000);
@@ -1651,7 +1882,7 @@ async function ask(text: string) {
       signal: ctrl.signal,
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-app-key': key },
-      body: JSON.stringify({ history: turns.map(({ role, content, ctx }) => ({ role, content, ctx })), attachments: files.map(({ kind, name, data }) => ({ kind, name, data })), lat: loc.lat, lon: loc.lon, city: loc.label, cc: loc.cc, prefs }),
+      body: JSON.stringify({ history: turns.map(({ role, content, ctx }) => ({ role, content, ctx })), attachments: files.map(({ kind, name, data }) => ({ kind, name, data })), lat: here.lat, lon: here.lon, city: here.label, cc: here.cc, prefs }),
     });
     if (r.status === 413) throw new Error('Those files are too big: try fewer photos or a smaller PDF.');
     if (!r.ok || !r.body) throw new Error((await r.json().catch(() => ({}))).error ?? `Request failed (${r.status})`);
@@ -1697,19 +1928,27 @@ async function ask(text: string) {
     }
     turns.push({ role: 'assistant', content: answer || '(no answer)', ctx, extras });
   } catch (err: any) {
-    const msg = err?.name === 'AbortError' ? 'This is taking too long: the data source seems stuck. Please ask again in a moment.' : err.message;
-    turns.push({ role: 'assistant', content: liveText ? `${liveText}\n\n⚠️ ${msg}` : `⚠️ ${msg}`, extras });
+    if (stopped) turns.push({ role: 'assistant', content: `${liveText ? `${liveText}\n\n` : ''}(stopped)`, extras });
+    else {
+      const msg = err?.name === 'AbortError' ? 'This is taking too long: the data source seems stuck. Please ask again in a moment.' : err.message;
+      turns.push({ role: 'assistant', content: liveText ? `${liveText}\n\n⚠️ ${msg}` : `⚠️ ${msg}`, extras });
+    }
   }
   clearInterval(tick);
   work.stop();
   if (turns.length > 40) turns.splice(0, turns.length - 40);
   conv.updated = Date.now();
+  finished = true;
   busyConvs.delete(conv.id);
+  runs.delete(conv.id);
   saveConvs();
   step.remove();
   live?.remove();
-  if (convId === conv.id) renderChat('answer'); // the user may have switched to another chat meanwhile
+  // next queued message of this chat (still there if the chat was not deleted meanwhile)
+  const next = convs.includes(conv) ? queues.get(conv.id)?.shift() : undefined;
+  if (convId === conv.id) renderChat(next ? 'bottom' : 'answer'); // the user may have switched to another chat meanwhile
   else paintChatTop();
+  if (next) answer(conv, next.text, next.files);
 }
 
 /* =================================================================== wire */
@@ -1805,6 +2044,7 @@ askInput.oninput = () => {
 // Boot: no popups. The inline gate asks for whatever is missing.
 setupFilters();
 setupSort();
+setupListView();
 setupConvs();
 trackAskbar();
 $('vClose').onclick = () => closeDialog('viewer');

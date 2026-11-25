@@ -1,6 +1,6 @@
 import { monidRun } from './monid';
 import { firstGood, tregCall, fromSerperPlace, toLiteReview } from './backfill';
-import { cached, hash, HOUR, DAY } from './store';
+import { cached, hash, HOUR, DAY, putFile, getFile } from './store';
 import { chatJson } from './llm';
 import { modelFor } from './models';
 import { countryAt, countryByCode, type Country } from '../countries';
@@ -269,7 +269,38 @@ export async function searchPlaces(p: SearchParams) {
     if (pl.reviews > 3000) pl.badges.push('very-popular');
   }
   places.sort((a, b) => b.score + b.foundIn.length * 0.03 - (a.score + a.foundIn.length * 0.03));
+  rememberCoords(places);
   return { country, places, queries: langs };
+}
+
+/* ------------------------------------------------------ place coordinates */
+
+/** Coordinates of every place we have seen in a search (also open_link, which searches): route_times needs them. */
+export type PlaceCoords = { id: string; name: string; address: string; lat: number; lon: number };
+const coordsMem = new Map<string, PlaceCoords>();
+
+export function rememberCoords(list: { id: string; name: string; address: string; lat: number; lon: number }[]) {
+  for (const p of list) {
+    if (!p.id || !p.lat || !p.lon) continue;
+    const c = { id: p.id, name: p.name, address: p.address, lat: p.lat, lon: p.lon };
+    const old = coordsMem.get(p.id);
+    coordsMem.set(p.id, c);
+    if (!old || old.lat !== c.lat || old.lon !== c.lon) putFile('coords', p.id, JSON.stringify(c)).catch(() => {});
+  }
+}
+
+export async function knownCoords(placeId: string): Promise<PlaceCoords | null> {
+  const m = coordsMem.get(placeId);
+  if (m) return m;
+  const raw = await getFile('coords', placeId);
+  if (!raw) return null;
+  try {
+    const c = JSON.parse(raw.toString()) as PlaceCoords;
+    coordsMem.set(placeId, c);
+    return c;
+  } catch {
+    return null;
+  }
 }
 
 /* ----------------------------------------------------------------- details */
