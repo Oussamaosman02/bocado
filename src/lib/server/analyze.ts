@@ -10,6 +10,7 @@ export type Prefs = {
   homeCurrency?: string;
   partySize?: number;
   chinese?: boolean; // include Xiaohongshu digest (~$0.01)
+  travel?: 'walk' | 'drive' | 'both'; // how the user gets around: drives route_times modes and answers
 };
 
 /* ------------------------------------------------ specialist: menu reader */

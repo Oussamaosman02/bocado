@@ -87,7 +87,7 @@ const TOOLS: ToolDef[] = [
   fn('route_times', 'Real walking and driving distance + time from a hotel, address or place to up to 15 places (OpenStreetMap routing), with Google Maps directions links and a Grab/taxi time. Free, ~2-5 s. With to: [] it only locates the origin (returns its lat/lon, use them for search_places around the hotel).', {
     from: { type: 'string', description: 'Hotel/place name with its address as the user wrote it (e.g. "Sakura House: 15 ถนนสามล้าน ซอย6 Chiang Mai 50200"), a place_id, or "lat,lon"' },
     to: { type: 'array', items: { type: 'string' }, description: 'place_ids from search_places/open_link (max 15)' },
-    modes: { type: 'array', items: { type: 'string', enum: ['walk', 'drive'] }, description: 'Default both' },
+    modes: { type: 'array', items: { type: 'string', enum: ['walk', 'drive'] }, description: "Omit to use the user's Getting around setting" },
   }, ['from', 'to']),
 ];
 
@@ -109,6 +109,7 @@ function systemPrompt(i: AgentInput, c: Country, fx: number | null) {
   return `You are Bocado, a sharp, honest food & travel scout for a traveller from Europe (home currency ${i.prefs.homeCurrency ?? 'EUR'}).
 User location: ${i.city ?? ''} lat ${i.lat.toFixed(4)}, lon ${i.lon.toFixed(4)} (${c.name}, currency ${c.currency}). Today: ${new Date().toISOString().slice(0, 10)}.
 Permanent diet rules: ${i.prefs.diet.join(', ') || 'none'}. Personal notes: ${i.prefs.notes || 'none'}. Party size: ${i.prefs.partySize ?? 2}.
+Getting around (user setting): ${i.prefs.travel === 'drive' ? 'Grab/taxi: give driving (Grab) minutes, not walking times.' : i.prefs.travel === 'both' ? 'walking and Grab/taxi: give both times.' : 'WALKING: give walking minutes only; mention Grab only when a walk is over ~25 min.'} Unless the user asks otherwise in the chat.
 
 How you work:
 - Use tools; never invent places, prices or facts. Google ratings are often inflated: prefer the score/badges, trust score and analysis.
@@ -124,7 +125,7 @@ Accuracy (most important):
 - For follow-up questions about places already analysed, use the facts from earlier turns; call analyze_place again if a detail you need is missing.
 - Respect the diet rules strictly; call out hidden violations (e.g. pork in larb, bacon in salads).
 - When the user asks for a plan, guide, itinerary, PDF or presentation: gather facts first, then call create_document. Use real photos (place_photos) by default; generate_image only if asked or nothing real fits. A budget/day-plan infographic (kind=infographic, exact prices in both currencies) is a great addition to guides.
-- Distances & travel times: when the user gives a hotel/address/place to start from, or asks how far / how long to walk / Grab time, call route_times (from = their text as written, to = the place_ids). Do it BEFORE create_document so guides and PDFs include walking minutes, Grab/taxi minutes and the directions links. Never say distances or travel times can't be checked; if route_times returns an Error, ask for a Google Maps link of the hotel. Rows with source "estimate" are approximate: say "approx.". To find places near the hotel, call route_times with to: [] first and pass its origin lat/lon to search_places.
+- Distances & travel times: when the user gives a hotel/address/place to start from, or asks how far / how long to walk / Grab time, call route_times (from = their text as written, to = the place_ids). Do it BEFORE create_document so guides and PDFs include travel minutes (in the user's Getting around setting) and the directions links. Never say distances or travel times can't be checked; if route_times returns an Error, ask for a Google Maps link of the hotel. Rows with source "estimate" are approximate: say "approx.". To find places near the hotel, call route_times with to: [] first and pass its origin lat/lon to search_places.
 - Links: whenever the user pastes a URL (Google Maps short links included), call open_link first. To check a place by name, search_places with its exact name usually returns it as the first result.
 - Attached photos/PDFs arrive already transcribed in the user's message; use them (menus, ingredient lists, screenshots of places).
 - Answer in the user's language, concise, mobile-friendly Markdown: short bullets, bold place names, link Google Maps URLs.
@@ -222,7 +223,7 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         return JSON.stringify({ url: img.url, model: img.model });
       }
       case 'route_times': {
-        const r = await routeTimes({ from: String(a.from ?? ''), to: Array.isArray(a.to) ? a.to.map(String) : [], modes: a.modes, near: { lat: input.lat, lon: input.lon }, cc: input.cc });
+        const r = await routeTimes({ from: String(a.from ?? ''), to: Array.isArray(a.to) ? a.to.map(String) : [], modes: a.modes?.length ? a.modes : input.prefs.travel === 'drive' ? ['drive'] : input.prefs.travel === 'both' ? ['walk', 'drive'] : ['walk'], near: { lat: input.lat, lon: input.lon }, cc: input.cc });
         const o = r.origin;
         ctx.push(`origin ${o.name} @${o.lat.toFixed(5)},${o.lon.toFixed(5)}`);
         r.rows.forEach((x) => x.name && ctx.push(`${x.name}=${x.place_id} [from ${o.name.slice(0, 40)}: ${x.walk ? `walk ${x.walk.km} km ${x.walk.min} min` : ''}${x.drive ? `; ${x.drive.grab}` : ''}${x.walk?.source === 'estimate' || x.drive?.source === 'estimate' ? ' (approx.)' : ''}]`));
