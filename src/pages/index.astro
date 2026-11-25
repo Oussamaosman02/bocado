@@ -74,9 +74,14 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
 
         <div id="bulk" class="bulk" hidden>
           <span id="resultCount"></span>
+          <div id="viewSeg" class="viewseg" role="group" aria-label="Show results as">
+            <button type="button" data-lv="list" aria-label="List view" title="List"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="6" height="6" rx="1.5"/><rect x="3" y="14" width="6" height="6" rx="1.5"/><path d="M13 6h8M13 9h5M13 16h8M13 19h5"/></svg></button>
+            <button type="button" data-lv="table" aria-label="Table view" title="Table"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M3 14.5h18M9 4v16"/></svg></button>
+          </div>
           <button id="checkTop" class="link-btn"><Fragment set:html={icon('spark')} /> AI-check top 10</button>
         </div>
         <ul id="results" class="list"></ul>
+        <div id="resultsTable" class="tbl-wrap" hidden></div>
       </section>
 
       <!-- MAP -->
