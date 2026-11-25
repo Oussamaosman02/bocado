@@ -1,24 +1,63 @@
-// Bocado service worker: app shell cache-first, rates network-first, everything else network-only.
-const SHELL = 'bocado-shell-v16';
+// Bocado service worker.
+//  - HTML navigations: network-first (never stale online), cached shell when offline / very slow.
+//  - Hashed /_astro/* build assets: cache-first (immutable).
+//  - Icons, manifest, /vendor: stale-while-revalidate.
+//  - /api/*: network-only, except /api/rates (network-first, cached copy offline for the converter).
+//  - Updates: a new worker waits until the page asks it to take over (SKIP_WAITING, sent by
+//    src/scripts/pwa.ts from the "New version ready" banner); the first install activates at once.
+const SHELL = 'bocado-shell-v17';
+const PRECACHE = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
+const NAV_TIMEOUT = 7000; // on lie-fi, fall back to the cached shell after this long (if we have one)
+
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png'])).then(() => self.skipWaiting()));
+  // No skipWaiting here: an update waits for the user's "Reload" tap so a running page never
+  // swaps workers (and caches) underneath itself. First installs activate immediately anyway.
+  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(PRECACHE.map((u) => new Request(u, { cache: 'reload' })))));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== SHELL).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
+self.addEventListener('message', (e) => {
+  if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting();
+});
+
+const put = (req, res) => caches.open(SHELL).then((c) => c.put(req, res)).catch(() => {});
+
+function navigate(e, url) {
+  const net = fetch(e.request).then((r) => {
+    if (r.ok && url.pathname === '/') put('/', r.clone());
+    return r;
+  });
+  e.waitUntil(net.catch(() => {})); // let the cache refresh finish even if we answered from cache
+  const offline = () => caches.match('/').then((hit) => hit || Response.error());
+  const timeout = new Promise((res) => setTimeout(res, NAV_TIMEOUT)).then(() => caches.match('/')).then((hit) => hit || new Promise(() => {})); // no cache: keep waiting on the network
+  return Promise.race([net.catch(offline), timeout]);
+}
+
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname === '/api/rates') {
-    e.respondWith(fetch(e.request).then((r) => { const c = r.clone(); caches.open(SHELL).then((s) => s.put(e.request, c)); return r; }).catch(() => caches.match(e.request)));
+  const p = url.pathname;
+  if (p === '/api/rates') {
+    e.respondWith(fetch(e.request).then((r) => { if (r.ok) put(e.request, r.clone()); return r; }).catch(() => caches.match(e.request).then((hit) => hit || Response.error())));
     return;
   }
-  if (url.pathname.startsWith('/api/')) return;
-  // Navigations: fresh when online, cached shell offline.
+  if (p.startsWith('/api/') || p === '/sw.js') return; // network-only, never cached
   if (e.request.mode === 'navigate') {
-    e.respondWith(fetch(e.request).then((r) => { if (url.pathname === '/') { const c = r.clone(); caches.open(SHELL).then((s) => s.put('/', c)); } return r; }).catch(() => caches.match('/')));
+    e.respondWith(navigate(e, url));
     return;
   }
-  // Hashed build assets & icons: cache-first.
-  e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request).then((r) => { if (r.ok && (url.pathname.startsWith('/_astro/') || url.pathname.startsWith('/icon'))) { const c = r.clone(); caches.open(SHELL).then((s) => s.put(e.request, c)); } return r; })));
+  if (p.startsWith('/_astro/')) {
+    // Content-hashed: a cached copy is always the right one.
+    e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request).then((r) => { if (r.ok) put(e.request, r.clone()); return r; })));
+    return;
+  }
+  if (p.startsWith('/icon') || p === '/manifest.webmanifest' || p.startsWith('/vendor/')) {
+    e.respondWith(caches.match(e.request).then((hit) => {
+      const net = fetch(e.request).then((r) => { if (r.ok) put(e.request, r.clone()); return r; });
+      if (hit) { e.waitUntil(net.catch(() => {})); return hit; }
+      return net;
+    }));
+  }
+  // Anything else: browser default (network).
 });
