@@ -826,3 +826,6 @@ dialog.viewer::backdrop { background: #000; }
 
 /* place page: loading note above the skeleton */
 #pLoadNote { color: var(--muted); font-size: 13px; margin-bottom: 10px; display: flex; gap: 8px; align-items: center; }
+
+/* chat: keep scrolled-to messages clear of the sticky chat bar (top) and the fixed ask bar + tab bar (bottom) */
+.chat .msg { scroll-margin-top: calc(var(--header, 64px) + 64px); scroll-margin-bottom: calc(var(--tabbar) + var(--askbar-h, 72px) + 16px); }

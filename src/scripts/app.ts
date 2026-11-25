@@ -1304,11 +1304,22 @@ function bubble(role: 'user' | 'bot' | 'step', html: string) {
   d.className = `msg ${role}`;
   d.innerHTML = html;
   $('chat').append(d);
-  d.scrollIntoView({ block: 'end', behavior: 'smooth' });
   return d;
 }
+/**
+ * Bring a chat message into view above the fixed ask bar + tab bar (CSS scroll-margin keeps it clear
+ * of them). A long answer is shown from its start so it can be read top-down; a short one is shown whole.
+ */
+function reveal(el: Element | null, smooth = true) {
+  if (!el) return;
+  const room = window.innerHeight - (document.querySelector('.askbar')?.getBoundingClientRect().height ?? 0) - 160;
+  const long = (el as HTMLElement).offsetHeight > room;
+  el.scrollIntoView({ block: long ? 'start' : 'end', behavior: smooth ? 'smooth' : 'auto' });
+}
+/** True when the reader is already at (or near) the bottom: only then do we follow streaming text. */
+const nearBottom = () => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 220;
 const chatPlaces = new Map<string, Place>(store.get<[string, Place][]>('chatPlaces', []));
-function renderChat() {
+function renderChat(focus: 'answer' | 'bottom' | 'none' = 'bottom') {
   const c = $('chat');
   c.querySelectorAll('.msg').forEach((m) => m.remove());
   chatHistory = convs.find((x) => x.id === convId)?.turns ?? [];
@@ -1318,6 +1329,10 @@ function renderChat() {
     if (t.role === 'user') bubble('user', filesHtml(t.files) + linkify(esc(t.content)));
     else bubble('bot', (t.extras ?? '') + md(t.content));
   }
+  const msgs = c.querySelectorAll('.msg');
+  const last = msgs[msgs.length - 1] ?? null;
+  if (focus === 'answer') reveal(last);
+  else if (focus === 'bottom') last?.scrollIntoView({ block: 'end' });
 
 }
 /* ------------------------------------------------------------ conversations */
@@ -1421,6 +1436,12 @@ function paintConvs() {
     inp.onblur = () => renaming && done(true);
     inp.onclick = (e) => e.stopPropagation();
   }
+}
+/** The ask bar grows (attachments, multi-line text): keep its height in a CSS var for scroll-margin. */
+function trackAskbar() {
+  const bar = document.querySelector('.askbar') as HTMLElement | null;
+  if (!bar || !('ResizeObserver' in window)) return;
+  new ResizeObserver(() => document.documentElement.style.setProperty('--askbar-h', `${Math.ceil(bar.getBoundingClientRect().height)}px`)).observe(bar);
 }
 function setupConvs() {
   $('chatsBtn').onclick = () => { convQuery = ''; ($('convSearch') as HTMLInputElement).value = ''; confirmDel = ''; renaming = ''; paintConvs(); openDialog('chatsDlg'); };
@@ -1612,11 +1633,13 @@ async function ask(text: string) {
   let paintQueued = false;
   const paintLive = () => {
     paintQueued = false;
+    const follow = nearBottom();
     if (!live) {
       live = bubble('bot', '');
       step.after(live);
     }
     live.innerHTML = extras + md(liveText);
+    if (follow) live.scrollIntoView({ block: 'end' });
   };
   let lastEvent = Date.now();
   const ctrl = new AbortController();
@@ -1685,7 +1708,7 @@ async function ask(text: string) {
   saveConvs();
   step.remove();
   live?.remove();
-  if (convId === conv.id) renderChat(); // the user may have switched to another chat meanwhile
+  if (convId === conv.id) renderChat('answer'); // the user may have switched to another chat meanwhile
   else paintChatTop();
 }
 
@@ -1783,6 +1806,7 @@ askInput.oninput = () => {
 setupFilters();
 setupSort();
 setupConvs();
+trackAskbar();
 $('vClose').onclick = () => closeDialog('viewer');
 if (loc) setLoc(loc);
 if (lastQuery) ($('q') as HTMLInputElement).value = lastQuery;
