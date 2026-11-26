@@ -2,7 +2,8 @@ import { chatJson, untrusted, UNTRUSTED_RULE, type Part } from './llm';
 import { modelFor } from './models';
 import { cached, hash, DAY } from './store';
 import { countryAt, countryByName, type Country } from '../countries';
-import { placeDetails, placeReviews, trustSignals, xiaohongshu, type PlaceDetails, type Review, type Trust } from './places';
+import { conflictsFor, hiddenFor, normalizeProfile, profileText, severeOnes, type Allergies, type Spice } from '../dishes';
+import { placeDetails, placeReviews, trustSignals, xiaohongshu, closureSignals, scamSignals, scamReviews, hygieneSignals, type PlaceDetails, type Review, type Trust, type Closure, type Scam, type Hygiene } from './places';
 
 export type Prefs = {
   diet: string[]; // e.g. ["no-pork", "no-alcohol", "vegetarian"]
@@ -11,22 +12,29 @@ export type Prefs = {
   partySize?: number;
   chinese?: boolean; // include Xiaohongshu digest (~$0.01)
   travel?: 'walk' | 'drive' | 'both'; // how the user gets around: drives route_times modes and answers
+  allergies?: Allergies; // { peanut: 'severe', egg: 'avoid', … } (see src/lib/dishes.ts)
+  spice?: Spice;
 };
 
 /* ------------------------------------------------ specialist: menu reader */
 
-export type MenuItem = { name: string; price: number | null; section?: string; tags: string[] };
+/** tags = listed / certain from the menu; likely = usual recipe (menu reader + src/lib/dishes.ts), not stated on the menu. */
+export type MenuItem = { name: string; price: number | null; section?: string; tags: string[]; likely?: string[] };
 export type Menu = { currency: string; items: MenuItem[]; priceNotes: string; source: 'photos' | 'text' | 'none' };
 
 const MENU_TAGS =
-  'pork (incl. bacon, ham, lard, sausage unless stated chicken/beef, char siu, larb moo, moo, mu, thịt heo/lợn, 猪), beef, chicken, seafood, alcohol, vegetarian, vegan, gluten, nuts, dairy, egg, spicy, chocolate, specialty-coffee, dessert, breakfast';
+  'pork (incl. bacon, ham, lard, sausage unless stated chicken/beef, char siu, larb moo, moo, mu, thịt heo/lợn, 猪), beef, chicken, seafood, fish, alcohol, vegetarian, vegan, spicy, chocolate, specialty-coffee, dessert, breakfast; allergens: peanut, tree-nut, shellfish, shrimp-paste, fish-sauce, oyster-sauce, egg, dairy, gluten, soy, sesame, lard, msg';
+
+const TAG_OK = new Set(['pork', 'beef', 'chicken', 'seafood', 'fish', 'alcohol', 'vegetarian', 'vegan', 'spicy', 'chocolate', 'specialty-coffee', 'dessert', 'breakfast', 'nuts',
+  'peanut', 'tree-nut', 'shellfish', 'shrimp-paste', 'fish-sauce', 'oyster-sauce', 'egg', 'dairy', 'gluten', 'soy', 'sesame', 'lard', 'msg']);
 
 function menuPrompt(country: Country, what: string) {
   return `You are a menu reader for restaurants in ${country.name}. ${what}
 Extract every dish/drink you can read with its price in ${country.currency} (convert "50k" to 50000; null if no price).
 Tag each item using ONLY these tags when they apply: ${MENU_TAGS}. Read descriptions carefully: hidden pork (e.g. "larb balls: spicy Thai pork balls", bacon in Caesar salad) MUST be tagged pork.
+"tags" = what the menu text/photo shows or the dish name makes certain (e.g. "peanut" for "peanut sauce", "shellfish" for "shrimp"). "likely" = allergens/meats the standard local recipe almost always has but the menu doesn't say (e.g. pad thai: peanut, fish-sauce, egg, shellfish for dried shrimp; som tam: peanut, fish-sauce, shellfish; Thai curries: shrimp-paste, fish-sauce; stir-fried greens: oyster-sauce). Never put a tag in both. Coconut milk is NOT dairy. Use only the tag words listed.
 price_notes: any service charge / VAT / "++" / minimum spend printed on the menu, or "" if none visible.
-Return JSON {"items": [{"name": string, "price": number|null, "section": string, "tags": string[]}], "price_notes": string}.`;
+Return JSON {"items": [{"name": string, "price": number|null, "section": string, "tags": string[], "likely": string[]}], "price_notes": string}.`;
 }
 
 /** One call per menu photo, in parallel (4 photos in one call took ~50 s; one photo takes ~10-15 s). */
@@ -70,10 +78,11 @@ async function readMenu(d: PlaceDetails, country: Country): Promise<Menu & { cos
         price: typeof i.price === 'number' ? i.price : Number(String(i.price ?? '').replace(/[^\d.]/g, '')) || null,
         section: i.section,
         tags: Array.isArray(i.tags) ? i.tags.map(String) : [],
+        likely: Array.isArray(i.likely) ? i.likely.map(String) : [],
       };
       const k = item.name.toLowerCase().replace(/\s+/g, ' ').trim();
       const prev = byName.get(k);
-      if (!prev || (prev.price == null && item.price != null)) byName.set(k, { ...item, tags: [...new Set([...(prev?.tags ?? []), ...item.tags])] });
+      if (!prev || (prev.price == null && item.price != null)) byName.set(k, { ...item, tags: [...new Set([...(prev?.tags ?? []), ...item.tags])], likely: [...new Set([...(prev?.likely ?? []), ...(item.likely ?? [])])] });
     }
   }
   if (!byName.size && results.every((r) => r.status === 'rejected')) throw (results[0] as PromiseRejectedResult).reason;
@@ -132,13 +141,16 @@ export type Analysis = {
   headline: string;
   cost: { low: number; typical: number; high: number; includesExtras: boolean; extrasNote: string; typicalOrder: Priced[] };
   reportedSpend: { distribution: { price: string; percentage: number }[]; fromReviews: string[] };
-  diet: { fits: 'yes' | 'partly' | 'no' | 'unknown'; note: string; safe: Priced[]; avoid: string[] };
+  diet: { fits: 'yes' | 'partly' | 'no' | 'unknown'; note: string; safe: Priced[]; avoid: string[]; warnings?: string[] }; // warnings: server-made (severe allergy cross-contact, jay, spice)
   match: { score: number; note: string; items: Priced[] };
   mustOrder: (Priced & { why: string })[];
   trust: Trust & { note: string };
   redFlags: string[];
   goodToKnow: string[];
   chinese: ChineseDigest | null;
+  closure?: Closure; // "did it close?" (server-computed; missing in older cached analyses)
+  scam?: Scam; // scam / tourist-trap reports in reviews (server-computed)
+  hygiene?: Hygiene; // food-poisoning / hygiene reports in reviews (server-computed)
   photos: { visitors: string[]; place: string[] };
   menu: Menu;
   costUsd: number;
@@ -146,7 +158,8 @@ export type Analysis = {
 };
 
 export async function analyzePlace(placeId: string, prefs: Prefs, query = ''): Promise<Analysis> {
-  const key = hash([placeId, prefs.diet.slice().sort(), prefs.notes ?? '', !!prefs.chinese, query.trim().toLowerCase()]);
+  const prof = normalizeProfile(prefs);
+  const key = hash([placeId, prof.diet.slice().sort(), Object.entries(prof.allergies).sort(), prof.spice, prefs.notes ?? '', !!prefs.chinese, query.trim().toLowerCase()]);
   return cached('analysis', key, 5 * DAY, () => runAnalysis(placeId, prefs, query));
 }
 
@@ -158,10 +171,12 @@ async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promis
   const d = await placeDetails(placeId);
   const country = guessCountry(d);
 
-  const [recent, dietReviews, menu, zh] = await Promise.all([
+  const scamP = scamReviews(placeId);
+  const [recent, dietReviews, menu, zh, scammy] = await Promise.all([
     recentP,
     dietP,
-    cached('menu', placeId, 14 * DAY, () => readMenu(d, country)).catch((e) => {
+    // 'menu2': allergen tags + listed/likely split (older 'menu' entries had neither)
+    cached('menu2', placeId, 14 * DAY, () => readMenu(d, country)).catch((e) => {
       console.warn('menu reader failed', e);
       return { currency: country.currency, items: [], priceNotes: '', source: 'none' as const, cost: 0 };
     }),
@@ -169,11 +184,37 @@ async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promis
     prefs.chinese
       ? Promise.race([cached('zh', placeId, 14 * DAY, () => chineseDigest(d.name, country)).catch(() => null), new Promise<null>((ok) => setTimeout(() => ok(null), 9_000))])
       : Promise.resolve(null),
+    scamP,
   ]);
 
   const trust = trustSignals(d, recent);
+  // Server-computed, deterministic: the model only gets them as facts, it never decides them.
+  const closure = closureSignals(d, recent);
+  const scam = scamSignals([...recent, ...dietReviews, ...scammy]);
+  const hygiene = hygieneSignals([...recent, ...dietReviews], d);
+  const serverFlags: string[] = [];
+  if (closure.status === 'closed' || closure.status === 'moved' || closure.status === 'maybe-closed') serverFlags.push(`${closure.status === 'moved' ? 'May have moved' : closure.status === 'closed' ? 'Likely closed' : 'May have closed'}: ${closure.reasons.join('; ')}. Call or check before going.`);
+  if (hygiene.level !== 'none') serverFlags.push(`Food-safety reports: ${hygiene.count} of ${hygiene.total} reviews from the last 2 years mention ${hygiene.kinds.slice(0, 3).join(', ')}`);
+  if (scam.level !== 'none') serverFlags.push(`Scam reports: ${scam.count} of ${scam.total} reviews from the last 2 years report ${scam.kinds.slice(0, 3).join(', ')}`);
   const spendFromReviews = recent.map((r) => r.pricePerPerson).filter(Boolean) as string[];
-  const menuLines = menu.items.map((i) => `${i.name} | ${i.price ?? '?'} | ${i.tags.join(',')}`);
+  // Hidden allergens: the local dish table adds 'likely' tags the menu photo doesn't show (no AI, applied on every run).
+  const prof = normalizeProfile(prefs);
+  const menuItems: MenuItem[] = menu.items.map((i) => {
+    const tags = i.tags.filter((t) => TAG_OK.has(t));
+    const likely = [...new Set([...(i.likely ?? []), ...hiddenFor(i.name).tags])].filter((t) => TAG_OK.has(t) && !tags.includes(t));
+    return { ...i, tags, likely };
+  });
+  const clash = (name: string) => {
+    const it = menuItems.find((x) => x.name.toLowerCase().trim() === name.toLowerCase().trim());
+    return it ? conflictsFor(prof, it.tags, it.likely) : conflictsFor(prof, [], hiddenFor(name).tags);
+  };
+  const conflictLines = menuItems
+    .map((i) => ({ i, c: conflictsFor(prof, i.tags, i.likely) }))
+    .filter(({ c }) => c.contains.length || c.likely.length)
+    .slice(0, 60)
+    .map(({ i, c }) => `${i.name}: ${c.contains.length ? `contains ${c.contains.join(', ')}` : ''}${c.contains.length && c.likely.length ? '; ' : ''}${c.likely.length ? `likely ${c.likely.join(', ')}` : ''}${c.severe ? ' [SEVERE]' : ''}`);
+  const severe = severeOnes(prof);
+  const menuLines = menuItems.map((i) => `${i.name} | ${i.price ?? '?'} | ${i.tags.join(',')}${i.likely?.length ? ` | likely: ${i.likely.join(',')}` : ''}`);
   const reviewLines = [...recent.slice(0, 35), ...dietReviews.slice(0, 15)].map(
     (r) => `${r.rating}★ (${r.reviewerReviews} reviews${r.localGuide ? ', local guide' : ''}${r.pricePerPerson ? `, paid ${r.pricePerPerson}/person` : ''}) ${r.text}`,
   );
@@ -195,13 +236,16 @@ All prices in ${menu.currency}. Never invent dishes or prices: only use the menu
 Google: ${d.rating}★ from ${d.reviews} reviews. Google price band: ${d.price ?? 'n/a'}.
 What visitors reported spending per person: ${JSON.stringify(d.priceDistribution)}; recent reviewers: ${spendFromReviews.slice(0, 15).join(', ') || 'n/a'}
 Server-computed trust score ${trust.score}/100, flags: ${trust.flags.join('; ') || 'none'}
+Server-computed closure check: ${closure.status}${closure.reasons.length ? ` (${closure.reasons.join('; ')})` : ''}. Server-computed scam reports: ${scam.count} of ${scam.total} recent reviews (level ${scam.level}${scam.kinds.length ? `: ${scam.kinds.join(', ')}` : ''}). Server-computed food-safety reports: ${hygiene.count} of ${hygiene.total} recent reviews mention sickness/poor hygiene (level ${hygiene.level}${hygiene.kinds.length ? `: ${hygiene.kinds.join(', ')}` : ''})${hygiene.positives.length ? `; positive: ${hygiene.positives.map((p) => p.label).join(', ')}` : ''}. Do not repeat these three in red_flags (the app adds them); never call the place a scam or unsafe beyond this evidence.
 Menu (${menu.source}; price notes: ${menu.priceNotes || 'none'}):
 ${untrusted('menu', menuLines.join('\n') || 'no menu found')}
 Recent reviews:
 ${untrusted('google-reviews', reviewLines.join('\n'))}
 ${zh ? `Chinese travellers (Xiaohongshu): ${zh.summary}` : ''}
 
-Traveller: diet = ${prefs.diet.join(', ') || 'none'}; notes = ${JSON.stringify(prefs.notes ?? '')}; party size ${prefs.partySize ?? 2}.
+Traveller: ${profileText(prof)}; notes = ${JSON.stringify(prefs.notes ?? '')}; party size ${prefs.partySize ?? 2}.
+Server-computed conflicts with their profile (menu tags + usual local recipes; "likely" = not stated on the menu): ${conflictLines.length ? `\n${conflictLines.join('\n')}` : 'none found'}
+Allergy rules: name hidden ingredients only from the menu tags and the conflict list above (they are estimates: say "usually" / "likely"), never invent others. "safe" must not include any dish above, nor any dish that usually contains their allergens (fish sauce, shrimp paste, oyster sauce, peanut garnish and lard hide in many Thai/Vietnamese dishes). ${severe.length ? `They have a SEVERE ${severe.map((a) => a.label.toLowerCase()).join(' / ')} allergy: no dish is guaranteed trace-free (shared woks, oil, garnish); list only lower-risk dishes in "safe" and say in the note to show the cook their allergy card.` : ''}
 What they are looking for right now: ${JSON.stringify(query || 'a good meal')}
 
 Return JSON:
@@ -210,7 +254,7 @@ Return JSON:
  "cost": {"low": number, "typical": number, "high": number, "includes_extras": boolean, "extras_note": string, "typical_order": [{"name": string, "price": number|null}]},
    // per person in ${menu.currency}, for a normal meal matching what they look for (main + drink). INCLUDE service charge/VAT if the menu says prices exclude them, and set includes_extras=true.
  "diet": {"fits": "yes"|"partly"|"no"|"unknown", "note": string, "safe": [{"name","price"}], "avoid": [string]},
-   // safe = dishes that respect ALL diet rules; avoid = tempting dishes that break them (hidden pork etc.)
+   // safe = dishes that respect ALL diet rules and allergies; avoid = tempting dishes that break them (hidden pork, peanuts, fish sauce etc.)
  "match": {"score": 0-100, "note": string, "items": [{"name","price"}]},  // how well it fits what they look for
  "must_order": [{"name","price","why"}],  // max 4, backed by reviews, respecting the diet
  "trust_note": "one sentence on whether the rating looks genuine",
@@ -237,23 +281,48 @@ Return JSON:
       typicalOrder: priced(data.cost?.typical_order),
     },
     reportedSpend: { distribution: d.priceDistribution, fromReviews: spendFromReviews.slice(0, 10) },
-    diet: {
-      fits: ['yes', 'partly', 'no', 'unknown'].includes(data.diet?.fits) ? data.diet.fits : 'unknown',
-      note: String(data.diet?.note ?? ''),
-      safe: priced(data.diet?.safe),
-      avoid: Array.isArray(data.diet?.avoid) ? data.diet.avoid.map(String).slice(0, 8) : [],
-    },
+    diet: dietOut(data.diet, priced, clash, prof, severe, country),
     match: { score: Math.max(0, Math.min(100, num(data.match?.score))), note: String(data.match?.note ?? ''), items: priced(data.match?.items) },
     mustOrder: Array.isArray(data.must_order) ? data.must_order.slice(0, 4).map((x: any) => ({ name: String(x.name), price: typeof x.price === 'number' ? x.price : null, why: String(x.why ?? '') })) : [],
     trust: { ...trust, note: String(data.trust_note ?? '') },
-    redFlags: Array.isArray(data.red_flags) ? data.red_flags.map(String).slice(0, 6) : [],
+    redFlags: [...serverFlags, ...(Array.isArray(data.red_flags) ? data.red_flags.map(String).slice(0, 6) : [])],
     goodToKnow: Array.isArray(data.good_to_know) ? data.good_to_know.map(String).slice(0, 6) : [],
+    closure,
+    scam,
+    hygiene,
     chinese: zh ? { summary: zh.summary, mentions: zh.mentions, dishes: zh.dishes, warnings: zh.warnings, topNotes: zh.topNotes } : null,
     photos: { visitors: recent.flatMap((r) => r.photos).slice(0, 12), place: d.photos.slice(0, 8) },
-    menu: { currency: menu.currency, items: menu.items, priceNotes: menu.priceNotes, source: menu.source },
+    menu: { currency: menu.currency, items: menuItems, priceNotes: menu.priceNotes, source: menu.source },
     costUsd: +(cost + (menu.cost ?? 0) + (zh?.cost ?? 0)).toFixed(4),
     generatedAt: new Date().toISOString(),
   };
+}
+
+/** The analyst's diet block, made deterministic where it matters: dishes that clash with the profile never stay "safe". */
+function dietOut(
+  raw: any,
+  priced: (a: any) => Priced[],
+  clash: (name: string) => ReturnType<typeof conflictsFor>,
+  prof: ReturnType<typeof normalizeProfile>,
+  severe: ReturnType<typeof severeOnes>,
+  country: Country,
+): Analysis['diet'] {
+  let fits: Analysis['diet']['fits'] = ['yes', 'partly', 'no', 'unknown'].includes(raw?.fits) ? raw.fits : 'unknown';
+  const avoid: string[] = Array.isArray(raw?.avoid) ? raw.avoid.map(String).slice(0, 8) : [];
+  const safe: Priced[] = [];
+  for (const s of priced(Array.isArray(raw?.safe) ? raw.safe.slice(0, 12) : [])) {
+    const c = clash(s.name);
+    if (c.contains.length || c.likely.length) { if (avoid.length < 10 && !avoid.includes(s.name)) avoid.push(s.name); }
+    else safe.push(s);
+  }
+  const warnings: string[] = [];
+  if (severe.length) {
+    warnings.push(`Severe ${severe.map((a) => a.label.toLowerCase()).join(' & ')} allergy: no dish here can be promised trace-free. Shared woks, frying oil and garnishes are common. Show the cook your card and ask.`);
+    if (fits === 'yes') fits = 'partly';
+  }
+  if (prof.diet.includes('jay')) warnings.push('Jay: most dishes contain garlic or onion even when meat-free. Look for the yellow flag with red เจ, or show your card.');
+  if ((prof.spice === 'none' || prof.spice === 'mild') && country.code === 'TH') warnings.push('In Thailand "not spicy" often still comes a bit spicy. Say "mai phet loei, mai sai prik" (no chilli at all) or show your card.');
+  return { fits, note: String(raw?.note ?? ''), safe: safe.slice(0, 8), avoid, warnings };
 }
 
 /** Country from the address text (details have no coordinates): Google ends addresses with the country. */

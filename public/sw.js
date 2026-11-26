@@ -5,7 +5,7 @@
 //  - /api/*: network-only, except /api/rates (network-first, cached copy offline for the converter).
 //  - Updates: a new worker waits until the page asks it to take over (SKIP_WAITING, sent by
 //    src/scripts/pwa.ts from the "New version ready" banner); the first install activates at once.
-const SHELL = 'bocado-shell-v17';
+const SHELL = 'bocado-shell-v18';
 const PRECACHE = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 const NAV_TIMEOUT = 7000; // on lie-fi, fall back to the cached shell after this long (if we have one)
 

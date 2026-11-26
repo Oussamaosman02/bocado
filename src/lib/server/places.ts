@@ -4,6 +4,7 @@ import { cached, hash, HOUR, DAY, putFile, getFile } from './store';
 import { chatJson } from './llm';
 import { modelFor } from './models';
 import { countryAt, countryByCode, type Country } from '../countries';
+import { SCAM_PATTERNS, NEGATED } from '../scams';
 
 /* ------------------------------------------------------------------ search */
 
@@ -32,7 +33,32 @@ export type Place = {
   cuisine: string | null; // "Italian", "Thai", "Cafe"…
   badges: string[]; // 'local' | 'zh' | 'few-reviews' | 'hidden-gem' | 'very-popular'
   foundIn: string[];
+  localScore: number; // 0-100, "where locals eat" heuristic (see localSignals)
+  localWhy: string[]; // short evidence lines behind localScore
+  listTrust?: ListTrust; // cheap rating-vs-review-count guess (see listTrust); the full trustSignals needs reviews
 };
+
+/* ---- list trust (review-trust score, list rows) ---- */
+
+export type ListTrust = { level: 'solid' | 'ok' | 'low' | 'unknown'; why: string };
+
+/**
+ * Free, list-only guess at how believable a rating is, from rating + review count alone (no histogram here).
+ * Bought "5★ for a free drink" ratings cluster at 4.8–5.0 with few reviews; big counts at 4.0–4.6 are hard to fake.
+ */
+export function listTrust(rating: number | null, reviews: number): ListTrust {
+  const r = rating ?? 0;
+  const n = reviews;
+  const nn = n.toLocaleString('en');
+  if (!rating || n === 0) return { level: 'unknown', why: 'No ratings yet' };
+  if (n < 20) return { level: 'low', why: `Only ${nn} reviews — too few to judge` };
+  if (r >= 4.9 && n < 150) return { level: 'low', why: `${r.toFixed(1)}★ from only ${nn} reviews — near-perfect scores this thin are often freebie-for-review` };
+  if (r >= 4.8 && n < 60) return { level: 'low', why: `${r.toFixed(1)}★ from only ${nn} reviews — too perfect for so few` };
+  if (n >= 1000 && r >= 3.8 && r <= 4.7) return { level: 'solid', why: `${r.toFixed(1)}★ from ${nn} reviews — a realistic score, hard to fake at that volume` };
+  if (n >= 300 && r >= 3.8 && r <= 4.6) return { level: 'solid', why: `${r.toFixed(1)}★ from ${nn} reviews — realistic` };
+  if (r >= 4.8 && n < 400) return { level: 'ok', why: `${r.toFixed(1)}★ from ${nn} reviews — high, check the review mix` };
+  return { level: 'ok', why: `${r.toFixed(1)}★ from ${nn} reviews` };
+}
 
 /** Google Maps universal link (the old `place/?q=place_id:` form makes the app search the raw id). */
 export const mapsLink = (name: string, id: string) =>
@@ -148,7 +174,7 @@ async function mapsSearch(q: string, lat: number, lon: number, hl: string, openN
     return list.length ? list : out?.place_results ? [fromPlaceResult(out.place_results)] : [];
   };
   const nonEmpty = (v: any[]) => v.length > 0;
-  return cached('search', hash(qp), 6 * HOUR, () =>
+  return cached<any[]>('search', hash(qp), 6 * HOUR, () =>
     firstGood<any[]>(
       'search',
       [
@@ -173,7 +199,15 @@ async function mapsSearch(q: string, lat: number, lon: number, hl: string, openN
       ],
       9_000,
     ),
-  );
+  ).then((rows) => rows.map(markClosedRow));
+}
+
+/** Google's closed flags → open_state text, so list rows can show a "Closed?" chip without extra calls. */
+function markClosedRow(x: any) {
+  if (!x || x.permanently_closed) return x;
+  if (x.temporarily_closed || x.business_status === 'CLOSED_TEMPORARILY') return { ...x, open_state: 'Temporarily closed' };
+  if (x.business_status === 'CLOSED_PERMANENTLY') return { ...x, permanently_closed: true };
+  return x;
 }
 
 /** Country at a point: Nominatim reverse geocoding (cached per ~10 km cell), bounding boxes as fallback. */
@@ -254,6 +288,8 @@ export async function searchPlaces(p: SearchParams) {
         cuisine: cuisineOf(x.types ?? [x.type ?? '']),
         badges: [],
         foundIn: [langs[i].tag],
+        localScore: 0,
+        localWhy: [],
       });
     }
   });
@@ -267,10 +303,63 @@ export async function searchPlaces(p: SearchParams) {
     if (pl.reviews < 40) pl.badges.push('few-reviews');
     else if (pl.reviews < 400 && (pl.rating ?? 0) >= 4.6) pl.badges.push('hidden-gem');
     if (pl.reviews > 3000) pl.badges.push('very-popular');
+    Object.assign(pl, localSignals(pl, country));
+    pl.listTrust = listTrust(pl.rating, pl.reviews);
   }
   places.sort((a, b) => b.score + b.foundIn.length * 0.03 - (a.score + a.foundIn.length * 0.03));
   rememberCoords(places);
   return { country, places, queries: langs };
+}
+
+/* ------------------------------------------------------ "where locals eat" */
+
+const LANG_NAME: Record<string, string> = { th: 'Thai', vi: 'Vietnamese', km: 'Khmer', lo: 'Lao', ms: 'Malay', id: 'Indonesian', fil: 'Filipino', ko: 'Korean', ja: 'Japanese', es: 'Spanish' };
+/** Words (English + local) that say "this is the country's own food". */
+const LOCAL_FOOD: Record<string, RegExp> = {
+  TH: /thai|ไทย|northern|lanna|isan|isaan|อีสาน|khao ?soi|ข้าวซอย|ก๋วยเตี๋ยว|ข้าว|ส้มตำ|som ?tam|jok|โจ๊ก|khao ?tom|ข้าวต้ม|ตามสั่ง|ตลาด|market|noodle|street food/i,
+  VN: /vietnam|việt|phở|\bpho\b|bún|bánh|cơm|com tam|quán|lẩu|nướng|ốc|chợ|market|noodle|street food/i,
+};
+/** The place's own name is written in the local script (Thai letters, Vietnamese tone marks). */
+const LOCAL_SCRIPT: Record<string, RegExp> = { TH: /[\u0E00-\u0E7F]/, VN: /[ạảãàáâậầấẩẫăắằặẳẵđêềếểễệôồốổỗộơờớởỡợưừứửữự]/i, KH: /[\u1780-\u17FF]/, LA: /[\u0E80-\u0EFF]/ };
+const FOREIGN_FOOD = /italian|pizza|burger|steak|mexican|french|western|american|brunch|bistro|gastro|international|fusion|tapas|sushi|ramen|korean|japanese|indian|lebanese|greek/i;
+const NOT_LOCAL = /hotel|resort|hostel|\bmall\b|shopping (center|centre)|central festival|maya lifestyle|one nimman|starbucks|mcdonald|kfc|burger king|subway|pizza hut|swensen|black canyon|cafe amazon|café amazon|highlands coffee|phúc long|phuc long|the coffee house|katinat|mk restaurant|s&p|sizzler|fuji restaurant|yayoi|bar b q plaza|sukishi|after you/i;
+/** Cheap meal ceiling (top of Google's per-person band) in local money. */
+const CHEAP: Record<string, number> = { THB: 200, VND: 120_000, KHR: 25_000, LAK: 100_000, MYR: 20, IDR: 60_000, PHP: 250 };
+
+/**
+ * Deterministic, free "where locals eat" score from what one search already returned:
+ * local-language hit, local cuisine, an honest rating band backed by many reviews, low price, not a chain/hotel/mall.
+ * A 4.3★ from 2,000 reviews beats a 4.9★ from 60 (ratings bought with freebies cluster at 4.8–5.0).
+ */
+export function localSignals(pl: Place, country: Country): { localScore: number; localWhy: string[] } {
+  let s = 20;
+  const why: string[] = [];
+  const text = [pl.name, pl.type, ...pl.types, pl.cuisine ?? ''].join(' | ');
+  const lang = LANG_NAME[country.lang] ?? 'local-language';
+  if (pl.foundIn.includes('local')) {
+    s += 25;
+    if (!pl.foundIn.includes('en')) { s += 8; why.push(`only found via ${lang} search`); } else why.push(`found via ${lang} search`);
+  }
+  const script = LOCAL_SCRIPT[country.code];
+  if (script?.test(pl.name)) { s += 10; why.push(`${lang} name`); }
+  const foodRe = LOCAL_FOOD[country.code];
+  if (foodRe?.test(text) && !FOREIGN_FOOD.test(text)) { s += 18; why.push(`${pl.cuisine && pl.cuisine !== 'Restaurant' && pl.cuisine !== 'Other' ? pl.cuisine : lang} food`); }
+  else if (FOREIGN_FOOD.test(text)) s -= 12;
+  const r = pl.rating ?? 0;
+  const n = pl.reviews;
+  if (r >= 3.9 && r <= 4.6 && n >= 300) { s += 18; why.push(`${r.toFixed(1)}★ from ${n.toLocaleString('en')} reviews — realistic`); }
+  else if (r >= 4.0 && r <= 4.6 && n >= 80) { s += 10; why.push(`${r.toFixed(1)}★ from ${n.toLocaleString('en')} reviews — realistic`); }
+  else if (r >= 4.8 && n < 300) s -= 8; // perfect score, thin evidence: often freebie-for-review
+  if (n >= 1000) s += 4;
+  else if (n < 30) s -= 8;
+  const cheapMax = CHEAP[country.currency];
+  const sym = (pl.price ?? '').replace(/[^\p{Sc}]/gu, '');
+  if ((cheapMax && pl.priceMax != null && pl.priceMax <= cheapMax) || (pl.priceMin == null && sym.length === 1)) {
+    s += 12;
+    why.push(`cheap${pl.price ? ` (${pl.price})` : ''}`);
+  } else if (cheapMax && pl.priceMin != null && pl.priceMin > cheapMax * 2) s -= 10;
+  if (NOT_LOCAL.test(text)) s -= 30;
+  return { localScore: Math.max(0, Math.min(100, Math.round(s))), localWhy: why.slice(0, 4) };
 }
 
 /* ------------------------------------------------------ place coordinates */
@@ -326,6 +415,7 @@ export type PlaceDetails = {
   type: string;
   highlights: string[];
   busy: { now: string | null; spend: string | null; today: { time: string; score: number }[] } | null;
+  closed?: 'permanent' | 'temporary' | null; // Google's own closed flag (missing in older cache entries)
 };
 
 const bigImg = (u: string) => u.replace(/=(s0|w\d+-h\d+[^=]*|n-k-no)$/, '=w1200');
@@ -383,6 +473,12 @@ export async function placeDetails(placeId: string): Promise<PlaceDetails> {
       snippets: (pl.user_reviews?.summary ?? []).map((r: any) => `${r.rating}★ ${r.snippet}`),
       phone: pl.phone ?? null,
       openState: pl.open_state ?? '',
+      closed:
+        pl.permanently_closed || pl.business_status === 'CLOSED_PERMANENTLY' || /permanently closed|closed permanently/i.test(String(pl.open_state ?? ''))
+          ? 'permanent'
+          : pl.temporarily_closed || pl.business_status === 'CLOSED_TEMPORARILY' || /temporarily closed|closed temporarily/i.test(String(pl.open_state ?? ''))
+            ? 'temporary'
+            : null,
       type: pl.type ?? '',
       highlights: (pl.extensions ?? []).flatMap((e: any) => Object.values(e ?? {}).flat()).filter((x: unknown) => typeof x === 'string').slice(0, 12) as string[],
       busy: pl.popular_times
@@ -465,6 +561,9 @@ export type Trust = {
   oneStarShare: number | null;
   newAccountShare: number | null;
   recentBurst: boolean;
+  ratings?: number; // total ratings in Google's 5→1★ histogram
+  recentAvg?: number | null; // average stars of the newest reviews we read
+  recentN?: number; // how many newest reviews recentAvg is based on
 };
 
 export function trustSignals(d: PlaceDetails, recent: Review[]): Trust {
@@ -520,7 +619,300 @@ export function trustSignals(d: PlaceDetails, recent: Review[]): Trust {
     oneStarShare: one,
     newAccountShare: newShare,
     recentBurst: burst,
+    ratings: total,
+    recentAvg: recent.length >= 5 ? Math.round((recent.reduce((a, r) => a + r.rating, 0) / recent.length) * 10) / 10 : null,
+    recentN: recent.length,
   };
+}
+
+/* ------------------------------------------------- "did it close?" check */
+
+export type Evidence = { quote: string; date: string };
+export type Closure = {
+  status: 'open' | 'maybe-closed' | 'closed' | 'moved' | 'unknown';
+  reasons: string[];
+  lastReviewDate?: string;
+  evidence: Evidence[];
+};
+
+/** Review phrases that say the place closed / moved (EN, TH, VN). "Closes at 10" must NOT match. */
+const CLOSED_RE =
+  /permanently closed|closed (?:down|for good|permanently|forever)|(?:has|have|had) (?:now )?(?:closed|shut)(?! (?:at|early|on|for the day|for lunch|between))|shut down|out of business|no longer (?:open|exists?|in business|operating|operates|there|here|trading)|closed (?:its|their) doors|doesn'?t exist any ?more|does not exist any ?more|ปิดถาวร|ปิดกิจการ|เลิกกิจการ|ปิดตัว|đã đóng cửa|đóng cửa vĩnh viễn|ngừng (?:kinh doanh|hoạt động)|dẹp tiệm/i;
+const RENO_RE = /closed for renovation|under renovation|renovating|temporarily closed|closed temporarily|ปิดปรับปรุง|ปิดชั่วคราว|tạm (?:đóng cửa|ngừng|nghỉ)|đang sửa chữa/i;
+const MOVED_RE =
+  /(?:restaurant|shop|place|cafe|café|bar|store|stall|it|they|owner|has|have) (?:has |have |had )?(?:now )?(?:moved|relocated)\b|\brelocated\b|new (?:location|address|branch is)|moved (?:to|across|down|up|around) (?:a |the |their )?(?:new|corner|street|soi|road|block|next door)|ย้ายร้าน|ย้ายไป|ย้ายที่|ย้ายสถานที่|chuyển (?:địa điểm|sang địa chỉ|qua|đến|về)|dời (?:quán|tiệm|sang|qua|về)|đã chuyển/i;
+/** "Google says open but it was closed": hours on Google are wrong. */
+const WRONG_HOURS_RE = /(?:google|maps|listing) (?:says?|said|shows?|showed|claims?) (?:it'?s |it is |it was |they'?re )?open|(?:was|were|is) closed (?:when we (?:arrived|got there|came)|despite|even though)|closed (?:during|in) (?:the )?(?:listed|posted|opening) hours/i;
+
+const quoteAround = (text: string, idx: number, len = 140) => {
+  const t = text.replace(/\s+/g, ' ');
+  idx = Math.min(idx, t.length);
+  if (t.length <= len) return t;
+  const start = Math.max(0, Math.min(idx - 50, t.length - len));
+  return `${start > 0 ? '…' : ''}${t.slice(start, start + len - 2).trim()}…`;
+};
+const monthYear = (ms: number) => new Date(ms).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+const ageDays = (ms: number) => (Date.now() - ms) / DAY;
+
+/**
+ * Has this place closed or moved? Cheap and deterministic: Google's own closed flag, opening hours,
+ * how old the newest review is vs how often it used to get reviews, and recent reviews that say
+ * "permanently closed / moved". `recent` should be the NEWEST reviews (sort newestFirst).
+ * Old evidence that newer normal reviews contradict is ignored, so a reopened place isn't flagged.
+ */
+export function closureSignals(d: Pick<PlaceDetails, 'hours' | 'openState' | 'reviews'> & { closed?: PlaceDetails['closed'] }, recent: Review[]): Closure {
+  const reasons: string[] = [];
+  const dated = recent
+    .map((r) => ({ r, t: Date.parse(r.date) }))
+    .filter((x) => Number.isFinite(x.t))
+    .sort((a, b) => b.t - a.t);
+  const newest = dated[0]?.t;
+  const lastReviewDate = newest ? new Date(newest).toISOString().slice(0, 10) : undefined;
+
+  // Evidence counts only while it is "current": at most 2 newer reviews that don't repeat it.
+  type Hit = { kind: 'closed' | 'reno' | 'moved' | 'hours'; quote: string; date: string };
+  const hits: Hit[] = [];
+  let normalNewer = 0;
+  for (const { r, t } of dated) {
+    const text = r.text ?? '';
+    const m = MOVED_RE.exec(text) ?? null;
+    const c = CLOSED_RE.exec(text) ?? null;
+    const rn = RENO_RE.exec(text) ?? null;
+    const h = WRONG_HOURS_RE.exec(text) ?? null;
+    const hit = m ? { kind: 'moved' as const, i: m.index } : c ? { kind: 'closed' as const, i: c.index } : rn ? { kind: 'reno' as const, i: rn.index } : h ? { kind: 'hours' as const, i: h.index } : null;
+    if (!hit) {
+      normalNewer++;
+      continue;
+    }
+    if (normalNewer > 2 || ageDays(t) > 400) continue;
+    hits.push({ kind: hit.kind, quote: quoteAround(text, hit.i), date: new Date(t).toISOString().slice(0, 10) });
+  }
+  const n = (k: Hit['kind']) => hits.filter((x) => x.kind === k).length;
+  const ev = (kinds: Hit['kind'][]) => hits.filter((x) => kinds.includes(x.kind)).slice(0, 4).map(({ quote, date }) => ({ quote, date }));
+  const say = (k: number, what: string) => `${k} recent review${k > 1 ? 's' : ''} ${k > 1 ? 'say' : 'says'} ${what}`;
+
+  // Staleness: the place used to get reviews often, then they stopped.
+  let stale = false;
+  if (newest && dated.length >= 5) {
+    const span = dated.slice(0, Math.min(dated.length, 30));
+    const gap = span.length > 1 ? (span[0].t - span[span.length - 1].t) / DAY / (span.length - 1) : Infinity;
+    const age = ageDays(newest);
+    if ((age > 180 && d.reviews >= 50) || (Number.isFinite(gap) && age > 60 && age > gap * 8)) {
+      stale = true;
+      reasons.push(`No reviews since ${monthYear(newest)}${Number.isFinite(gap) && gap < 30 ? ` (it used to get one every ~${Math.max(1, Math.round(gap))} day${Math.round(gap) > 1 ? 's' : ''})` : ''}`);
+    }
+  }
+
+  let status: Closure['status'] = dated.length ? 'open' : 'unknown';
+  let evidence: Evidence[] = [];
+  if (d.closed === 'permanent' || /permanently closed/i.test(d.openState ?? '')) {
+    status = 'closed';
+    reasons.unshift('Google marks it permanently closed');
+    evidence = ev(['closed', 'moved']);
+  } else if (n('moved')) {
+    status = 'moved';
+    reasons.unshift(say(n('moved'), 'it moved'));
+    evidence = ev(['moved', 'closed']);
+  } else if (n('closed') >= 2) {
+    status = 'closed';
+    reasons.unshift(say(n('closed'), 'it closed for good'));
+    evidence = ev(['closed']);
+  } else if (d.closed === 'temporary' || /temporarily closed/i.test(d.openState ?? '')) {
+    status = 'maybe-closed';
+    reasons.unshift('Google marks it temporarily closed');
+    evidence = ev(['reno', 'closed', 'hours']);
+  } else if (n('closed') || n('reno') || n('hours') >= 2 || stale) {
+    status = 'maybe-closed';
+    if (n('closed')) reasons.unshift(say(n('closed'), 'it closed'));
+    if (n('reno')) reasons.push(say(n('reno'), 'it is closed for renovation'));
+    if (n('hours') >= 2) reasons.push(say(n('hours'), 'it was closed during the hours Google shows'));
+    evidence = ev(['closed', 'reno', 'hours']);
+  } else if (n('hours') === 1) {
+    reasons.push(say(1, 'it was closed during the hours Google shows'));
+    evidence = ev(['hours']);
+  }
+  if (status !== 'open' && status !== 'unknown' && !d.hours) reasons.push('No opening hours on Google');
+  return { status, reasons, lastReviewDate, evidence };
+}
+
+/* ------------------------------------------------------------- scam signals */
+
+export type Scam = {
+  level: 'none' | 'some' | 'many';
+  count: number; // independent reviews (≤3★, last ~2 years) that report it
+  total: number; // reviews scanned in that window
+  kinds: string[]; // human labels, most frequent first: "overcharged", "wrong bill"…
+  quotes: { text: string; date: string; rating: number }[];
+};
+
+/**
+ * Scam / tourist-trap reports in reviews we already have. Fair by design: one angry review is not a
+ * scam (≥2 independent mentions for "some"; ≥4, or ≥10% of recent reviews, for "many"), negations
+ * ("no hidden charges") don't count, 4-5★ reviews don't count (they often warn about OTHER places),
+ * and only the last ~2 years count. Duplicated texts count once.
+ */
+export function scamSignals(reviews: Review[]): Scam {
+  const seen = new Set<string>();
+  const cutoff = Date.now() - 730 * DAY;
+  let total = 0;
+  const kindCount = new Map<string, number>();
+  const hits: { text: string; date: string; rating: number; t: number }[] = [];
+  for (const r of reviews) {
+    const text = (r.text ?? '').trim();
+    const key = text ? text.slice(0, 120).toLowerCase() : `${r.date}|${r.rating}|${r.reviewerReviews}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const t = Date.parse(r.date);
+    if (Number.isFinite(t) && t < cutoff) continue;
+    total++;
+    if (!text || r.rating > 3) continue;
+    let first = -1;
+    const kinds: string[] = [];
+    for (const p of SCAM_PATTERNS) {
+      const re = new RegExp(p.re.source, 'gi');
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text))) {
+        if (!NEGATED.test(text.slice(Math.max(0, m.index - 25), m.index))) {
+          kinds.push(p.label);
+          if (first < 0 || m.index < first) first = m.index;
+          break;
+        }
+      }
+    }
+    if (!kinds.length) continue;
+    kinds.forEach((k) => kindCount.set(k, (kindCount.get(k) ?? 0) + 1));
+    hits.push({ text: quoteAround(text, first), date: Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : '', rating: r.rating, t: Number.isFinite(t) ? t : 0 });
+  }
+  const count = hits.length;
+  const level: Scam['level'] = count >= 4 || (count >= 2 && total > 0 && count / total >= 0.1) ? 'many' : count >= 2 ? 'some' : 'none';
+  return {
+    level,
+    count,
+    total,
+    kinds: [...kindCount.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k),
+    quotes: hits.sort((a, b) => b.t - a.t).slice(0, 4).map(({ text, date, rating }) => ({ text, date, rating })),
+  };
+}
+
+/**
+ * Reviews mentioning "scam" via Google's own keyword filter: litescrape ONLY ($0.002, cached 2 days).
+ * placeReviews' backups can't filter by keyword, so an (often genuinely) empty answer would cascade
+ * into Apify (~$0.02) on every place page — not worth it for a bonus signal.
+ */
+export const scamReviews = (placeId: string): Promise<Review[]> =>
+  cached('reviews-kw', hash([placeId, 'scam']), 2 * DAY, async () => {
+    const out = await monidRun<any>('litescrape', '/google/reviews', { queryParams: { place_id: placeId, hl: 'en', sort_by: 'newestFirst', num: 20, query: 'scam' } }, { maxCost: 0.002, timeoutMs: 15_000, attempts: 1 });
+    return ((out?.reviews ?? []) as any[]).map((r): Review => ({
+      rating: r.rating,
+      date: r.iso_date ?? r.date,
+      text: String(r.snippet ?? r.text ?? r.extracted_snippet?.original ?? '').replace(/<\/?b>/gi, '').slice(0, 600), // keyword hits come wrapped in <b>
+      reviewerReviews: r.user?.reviews ?? 0,
+      localGuide: !!r.user?.local_guide,
+      photos: [],
+    }));
+  }).catch(() => [] as Review[]);
+
+/* ------------------------------------------------------ food-safety signals */
+
+export type Hygiene = {
+  level: 'none' | 'some' | 'many';
+  count: number; // independent reviews (≤3★, last ~2 years) reporting sickness / poor hygiene
+  total: number; // reviews scanned in that window
+  kinds: string[]; // "food poisoning", "stomach trouble", "pests", "dirty" — most frequent first
+  quotes: { text: string; date: string; rating: number }[];
+  positives: { label: string; count: number }[]; // "very clean" (3), "open kitchen" (2), "Michelin Guide" (Google)
+};
+
+/** Complaint patterns (EN / TH / VN). Kept narrow on purpose: "sick" alone ("sick view") never matches. */
+const HYGIENE_PATTERNS: { label: string; re: RegExp }[] = [
+  { label: 'food poisoning', re: /food[- ]?poison|\bpoisoned\b|อาหารเป็นพิษ|ngộ độc/i },
+  {
+    label: 'stomach trouble',
+    re: /\b(?:got|get|getting|gotten|became|fell|felt|ended up|been) (?:\w+ )?(?:sick|ill)\b|made (?:us|me|him|her|them|my \w+|everyone|both of us) (?:\w+ )?(?:sick|ill)\b|\bsick (?:after|the (?:next|whole|same)|all night|for (?:\d|a |two|three|days))|threw up|throwing up|\bvomit|\bpuk(?:e|ed|ing)\b|diarrh|upset stomach|stomach (?:ache|pain|cramps?|problems?|issues?|bug|upset|was upset)|tummy (?:ache|issues?|troubles?|upset)|ท้องเสีย|ท้องร่วง|อาเจียน|ปวดท้อง|đau bụng|tiêu chảy|nôn mửa|buồn nôn|bị ói/i,
+  },
+  { label: 'pests', re: /cockroach|\broach(?:es)?\b|\brats?\b|\bmice\b|\bmouse\b(?! ?pad)|maggots?|แมลงสาบ|con gián|con chuột|có chuột/i },
+  { label: 'dirty', re: /\bdirty\b(?! cheap)|\bfilthy\b|unhygienic|unsanitary|poor hygiene|bad hygiene|no hygiene|hair in (?:my|the|our|his|her) (?:food|soup|dish|plate|noodles|rice|drink)|found (?:a )?(?:hair|bug|insect|fly)|สกปรก|ไม่สะอาด|ไม่ถูกสุขลักษณะ|\bbẩn\b|mất vệ sinh|không sạch|không vệ sinh/i },
+];
+
+const HYGIENE_POSITIVE: { label: string; re: RegExp }[] = [
+  { label: 'very clean', re: /\b(?:very|super|so|really|extremely|spotlessly|squeaky) clean\b|\bspotless\b|\bimmaculate\b|clean and tidy|\bhygienic\b|good hygiene|sạch sẽ|rất sạch|สะอาดมาก|สะอาดสะอ้าน/i },
+  { label: 'open kitchen', re: /open kitchen|see (?:them|the (?:chef|cook)s?) (?:cook|prepar)|watch (?:them|the (?:chef|cook)s?) (?:cook|prepar)|cooked (?:fresh )?in front of (?:you|us)|bếp mở|ครัวเปิด/i },
+  { label: 'Michelin Guide', re: /michelin|bib gourmand/i },
+];
+
+/** Negations and hedges right before a match: "didn't get sick", "nobody got sick", "worried about getting sick". */
+const HYGIENE_NEGATED = /\b(?:nobody|no ?one|none of us|neither of us|worried|afraid|scared|fear(?:ed)?|in case|risk of|chance of|avoid|without)\b[^.!?]{0,22}$/i;
+
+/**
+ * Food-safety reports in reviews we already have (no extra calls). Same fairness rules as scamSignals:
+ * ≥2 independent recent ≤3★ reviews for "some", ≥4 (or ≥10% of recent) for "many", negations don't count,
+ * duplicates count once. Positive chips need ≥2 4-5★ reviews, except Michelin when Google lists it.
+ */
+export function hygieneSignals(reviews: Review[], place?: { type?: string; highlights?: string[] }): Hygiene {
+  const seen = new Set<string>();
+  const cutoff = Date.now() - 730 * DAY;
+  let total = 0;
+  const kindCount = new Map<string, number>();
+  const posCount = new Map<string, number>();
+  const hits: { text: string; date: string; rating: number; t: number }[] = [];
+  const matchOne = (re: RegExp, text: string): number => {
+    const g = new RegExp(re.source, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = g.exec(text))) {
+      const before = text.slice(Math.max(0, m.index - 30), m.index);
+      if (!NEGATED.test(before) && !HYGIENE_NEGATED.test(before)) return m.index;
+    }
+    return -1;
+  };
+  for (const r of reviews) {
+    const text = (r.text ?? '').trim();
+    const key = text ? text.slice(0, 120).toLowerCase() : `${r.date}|${r.rating}|${r.reviewerReviews}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const t = Date.parse(r.date);
+    if (Number.isFinite(t) && t < cutoff) continue;
+    total++;
+    if (!text) continue;
+    if (r.rating >= 4) {
+      for (const p of HYGIENE_POSITIVE) if (matchOne(p.re, text) >= 0) posCount.set(p.label, (posCount.get(p.label) ?? 0) + 1);
+      continue;
+    }
+    let first = -1;
+    const kinds: string[] = [];
+    for (const p of HYGIENE_PATTERNS) {
+      const i = matchOne(p.re, text);
+      if (i < 0) continue;
+      kinds.push(p.label);
+      if (first < 0 || i < first) first = i;
+    }
+    if (!kinds.length) continue;
+    kinds.forEach((k) => kindCount.set(k, (kindCount.get(k) ?? 0) + 1));
+    hits.push({ text: quoteAround(text, first), date: Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : '', rating: r.rating, t: Number.isFinite(t) ? t : 0 });
+  }
+  const count = hits.length;
+  const level: Hygiene['level'] = count >= 4 || (count >= 2 && total > 0 && count / total >= 0.1) ? 'many' : count >= 2 ? 'some' : 'none';
+  const googleMichelin = [place?.type ?? '', ...(place?.highlights ?? [])].some((s) => /michelin|bib gourmand/i.test(s));
+  const positives = [...posCount.entries()].filter(([, n]) => n >= 2).map(([label, n]) => ({ label, count: n }));
+  if (googleMichelin && !positives.some((p) => p.label === 'Michelin Guide')) positives.push({ label: 'Michelin Guide', count: 0 }); // 0 = listed on Google, not from reviews
+  return {
+    level,
+    count,
+    total,
+    kinds: [...kindCount.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k),
+    quotes: hits.sort((a, b) => b.t - a.t).slice(0, 4).map(({ text, date, rating }) => ({ text, date, rating })),
+    positives: positives.sort((a, b) => b.count - a.count),
+  };
+}
+
+/** Place page: closure + scam signals from cached details/reviews (newest 50 is shared with the AI check). */
+export async function placeSignals(placeId: string): Promise<{ trust: Trust; closure: Closure; scam: Scam; hygiene: Hygiene }> {
+  const [d, newest, quality, scammy] = await Promise.all([
+    placeDetails(placeId),
+    placeReviews(placeId, { sort: 'newestFirst', num: 50 }).catch(() => [] as Review[]),
+    profileReviews(placeId).catch(() => [] as Review[]),
+    scamReviews(placeId),
+  ]);
+  return { trust: trustSignals(d, newest), closure: closureSignals(d, newest), scam: scamSignals([...newest, ...quality, ...scammy]), hygiene: hygieneSignals([...newest, ...quality], d) };
 }
 
 /* ------------------------------------------------------- Chinese travellers */

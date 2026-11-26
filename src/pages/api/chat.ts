@@ -1,6 +1,7 @@
 import type { APIRoute } from 'astro';
 import { guard, json } from '../../lib/server/guard';
 import { runAgent, type AgentEvent, type ChatTurn } from '../../lib/server/agent';
+import { profileFromBody } from '../../lib/dishes';
 
 /** Streams agent events as NDJSON so the UI can show progress (search → specialists → answer). */
 export const POST: APIRoute = async ({ request }) => {
@@ -44,12 +45,12 @@ export const POST: APIRoute = async ({ request }) => {
             city: String(b.city ?? '').slice(0, 80),
             cc: /^[a-z]{2}$/i.test(b.cc ?? '') ? b.cc : undefined,
             prefs: {
-              diet: Array.isArray(p.diet) ? p.diet.map(String).slice(0, 12) : [],
               notes: String(p.notes ?? '').slice(0, 500),
               homeCurrency: String(p.homeCurrency ?? 'EUR').slice(0, 3),
               partySize: Math.max(1, Math.min(20, Number(p.partySize) || 2)),
               chinese: p.chinese !== false,
               travel: p.travel === 'drive' || p.travel === 'both' ? p.travel : 'walk',
+              ...profileFromBody(p), // diet (legacy strings migrated), allergies + severity, spice
             },
           },
           emit,

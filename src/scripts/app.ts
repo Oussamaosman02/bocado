@@ -1,32 +1,46 @@
 import { md, esc } from '../lib/md';
 import { hideFollowups, splitFollowups } from '../lib/followups';
 import { countryAt, countryByCode } from '../lib/countries';
+import { mealNow, mealFit, type MealNow } from '../lib/meals';
+import { tipsFor } from '../lib/scams';
+import { ALLERGENS, DIET_STYLES, SPICES, TAG_LABEL, conflictsFor, normalizeProfile, hasProfile, severeOnes, type Allergies, type Spice, type Severity, type AllergenKey } from '../lib/dishes';
+import { CARD, CARD_LANGS, ASK, ALLERGEN_PHRASES, SEVERITY_LINE, DIET_PHRASES, SPICE_PHRASES, fill, type CardLang } from '../lib/phrases';
+import { healthFor, SICK_NOW, SEE_DOCTOR, AQI_TIPS, indoorGuess } from '../lib/health';
 
 /* ======================================================================= types */
 
 type Travel = 'walk' | 'drive' | 'both';
-type Prefs = { diet: string[]; notes: string; homeCurrency: string; partySize: number; chinese: boolean; travel?: Travel };
+type Prefs = { diet: string[]; notes: string; homeCurrency: string; partySize: number; chinese: boolean; travel?: Travel; allergies?: Allergies; spice?: Spice };
 type Loc = { lat: number; lon: number; label: string; cc?: string };
 type Place = {
   id: string; name: string; rating: number | null; reviews: number; score: number; type: string; types?: string[]; address: string;
   lat: number; lon: number; distanceM: number | null; price: string | null; priceMin: number | null; priceMax: number | null;
   openState: string; openNow: boolean | null; thumbnail: string | null; mapsUrl: string; badges: string[];
   hours?: Record<string, string> | null; cuisine?: string | null; website?: string | null;
+  localScore?: number; localWhy?: string[];
+  listTrust?: { level: 'solid' | 'ok' | 'low' | 'unknown'; why: string };
 };
+/** Server trustSignals(): 0-100 score + flags from the histogram and newest reviews. */
+type FullTrust = { score: number; flags: string[]; fiveStarShare?: number | null; oneStarShare?: number | null; newAccountShare?: number | null; recentBurst?: boolean; ratings?: number; recentAvg?: number | null; recentN?: number };
 type Priced = { name: string; price: number | null };
+type Closure = { status: 'open' | 'maybe-closed' | 'closed' | 'moved' | 'unknown'; reasons: string[]; lastReviewDate?: string; evidence: { quote: string; date: string }[] };
+type Scam = { level: 'none' | 'some' | 'many'; count: number; total: number; kinds: string[]; quotes: { text: string; date: string; rating: number }[] };
+type Hygiene = Scam & { positives: { label: string; count: number }[] };
 type Analysis = {
   placeId: string; name: string; currency: string; verdict: string; headline: string;
   cost: { low: number; typical: number; high: number; includesExtras: boolean; extrasNote: string; typicalOrder: Priced[] };
   reportedSpend: { distribution: { price: string; percentage: number }[]; fromReviews: string[] };
-  diet: { fits: string; note: string; safe: Priced[]; avoid: string[] };
+  diet: { fits: string; note: string; safe: Priced[]; avoid: string[]; warnings?: string[] };
   match: { score: number; note: string; items: Priced[] };
   mustOrder: (Priced & { why: string })[];
-  trust: { score: number; flags: string[]; note: string };
+  trust: FullTrust & { note: string };
   redFlags: string[]; goodToKnow: string[];
+  closure?: Closure; scam?: Scam; hygiene?: Hygiene;
   chinese: { summary: string; mentions: number; dishes: string[]; warnings: string[] } | null;
   photos: { visitors: string[]; place: string[] };
-  menu: { currency: string; items: { name: string; price: number | null; tags: string[] }[]; priceNotes: string; source: string };
+  menu: { currency: string; items: { name: string; price: number | null; tags: string[]; likely?: string[] }[]; priceNotes: string; source: string };
   costUsd: number;
+  priceLevel?: { ratio: number; matched: number; label: string; examples: { name: string; price: number; typical: number }[] } | null;
 };
 type Profile = {
   id: string; name: string; address: string; rating: number | null; reviews: number; price: string | null;
@@ -53,11 +67,11 @@ type Pending = FileMeta & { data: string };
 /* ======================================================================= consts */
 
 const DIETS: [string, string][] = [
-  ['no-pork', '🐷 No pork'], ['halal', '☪️ Halal'], ['vegetarian', '🥬 Vegetarian'], ['vegan', '🌱 Vegan'], ['no-alcohol', '🚫🍺 No alcohol'],
-  ['no-beef', '🐄 No beef'], ['no-seafood', '🦐 No seafood'], ['gluten-free', '🌾 Gluten-free'], ['nut-allergy', '🥜 Nut allergy'], ['not-spicy', '🌶️ Not spicy'],
-];
+  ['no-pork', '🐷 No pork'], ['halal', '☪️ Halal'], ['vegetarian', '🥬 Vegetarian'], ['vegan', '🌱 Vegan'], ['jay', '🟡 Jay (เจ)'], ['no-alcohol', '🚫🍺 No alcohol'],
+  ['no-beef', '🐄 No beef'], ['no-seafood', '🦐 No seafood'],
+]; // nut-allergy / gluten-free / not-spicy moved to allergies + spice (normalizeProfile migrates them)
 const TAG_FOR_DIET: Record<string, string[]> = {
-  'no-pork': ['pork'], halal: ['pork', 'alcohol'], vegetarian: ['pork', 'beef', 'chicken', 'seafood'], vegan: ['pork', 'beef', 'chicken', 'seafood', 'dairy', 'egg'],
+  'no-pork': ['pork'], halal: ['pork', 'alcohol'], jay: ['pork', 'beef', 'chicken', 'seafood', 'dairy', 'egg'], vegetarian: ['pork', 'beef', 'chicken', 'seafood'], vegan: ['pork', 'beef', 'chicken', 'seafood', 'dairy', 'egg'],
   'no-alcohol': ['alcohol'], 'no-beef': ['beef'], 'no-seafood': ['seafood'], 'gluten-free': ['gluten'], 'nut-allergy': ['nuts'], 'not-spicy': ['spicy'],
 };
 const DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -91,10 +105,13 @@ const store = {
 };
 
 let prefs: Prefs = store.get('prefs', { diet: ['no-pork'], notes: '', homeCurrency: 'EUR', partySize: 2, chinese: true });
+{ const n = normalizeProfile(prefs); prefs = { ...prefs, diet: n.diet, allergies: n.allergies, spice: n.spice }; } // old diet strings keep their meaning
 let key: string = store.get('key', '');
 let loc: Loc | null = store.get('loc', null);
 let saved: Record<string, Place> = store.get('saved', {});
 let analyses: Record<string, Analysis> = store.get('analyses', {});
+/** Full trust scores seen on place pages (signals), so list rows can show them instead of the cheap list guess. */
+let trustCache: Record<string, FullTrust> = store.get('trustCache', {});
 /* Conversations live on this phone: [{id, title, turns, archived…}]; the old single chat becomes the first one. */
 type Conv = { id: string; title: string; created: number; updated: number; archived?: boolean; titled?: boolean; turns: Turn[] };
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -116,6 +133,8 @@ let fx: Record<string, number> = store.get('fx', {});
 let filters: Filters = { ...DEFAULT_FILTERS, ...store.get<Partial<Filters>>('filters', {}) };
 filters.mix = { ...DEFAULT_FILTERS.mix, ...filters.mix };
 let places: Place[] = store.get('lastPlaces', []);
+/** "Local now" mode: rank by where locals eat at this hour (localScore + mealtime + open now). */
+let localNow: boolean = store.get('localNow', false);
 let lastQuery: string = store.get('lastQuery', '');
 let searchCenter: { lat: number; lon: number } | null = null;
 let view = 'explore';
@@ -304,6 +323,7 @@ function setLoc(l: Loc) {
   $('locLabel').textContent = l.label;
   renderFxChip();
   renderGate();
+  loadAir();
 }
 const nominatim = (path: string) => fetch(`https://nominatim.openstreetmap.org/${path}${path.includes('?') ? '&' : '?'}accept-language=en`).then((r) => r.json());
 function gps(): Promise<boolean> {
@@ -438,6 +458,7 @@ function openPrefs() {
   ($('pParty') as HTMLInputElement).value = String(prefs.partySize);
   ($('pChinese') as HTMLInputElement).checked = prefs.chinese;
   document.querySelectorAll<HTMLInputElement>('input[name="pTravel"]').forEach((r) => (r.checked = r.value === travel()));
+  paintAllergyForm();
   ($('pKey') as HTMLInputElement).value = key;
   openDialog('prefsDlg');
 }
@@ -449,6 +470,7 @@ function savePrefs() {
     partySize: Math.max(1, Number(($('pParty') as HTMLInputElement).value) || 2),
     chinese: ($('pChinese') as HTMLInputElement).checked,
     travel: (document.querySelector<HTMLInputElement>('input[name="pTravel"]:checked')?.value as Travel) ?? 'walk',
+    ...readAllergyForm(),
   };
   key = ($('pKey') as HTMLInputElement).value.trim();
   store.set('prefs', prefs);
@@ -456,6 +478,23 @@ function savePrefs() {
   renderFxChip();
   renderGate();
   renderAll();
+}
+
+const SEV_LABEL: [Severity | '', string][] = [['', '–'], ['avoid', 'Avoid'], ['allergy', 'Allergy'], ['severe', 'Severe']];
+const SESAME_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><g fill="currentColor"><ellipse cx="8" cy="9" rx="2.2" ry="3.4" transform="rotate(-25 8 9)"/><ellipse cx="15.5" cy="8" rx="2.2" ry="3.4" transform="rotate(20 15.5 8)"/><ellipse cx="11.5" cy="16" rx="2.2" ry="3.4" transform="rotate(-5 11.5 16)"/></g></svg>';
+const alIcon = (k: AllergenKey) => ALLERGENS.find((a) => a.key === k)?.icon || SESAME_SVG;
+function paintAllergyForm() {
+  const al = prefs.allergies ?? {};
+  $('allergyRows').innerHTML = ALLERGENS.map((a) => `<div class="al-row"><span class="al-name"><span class="al-ic">${alIcon(a.key)}</span>${esc(a.label)}</span><div class="al-seg">${SEV_LABEL.map(([v, l]) => `<label><input type="radio" name="al-${a.key}" value="${v}" ${(al[a.key] ?? '') === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>`).join('');
+  $('spiceSeg').innerHTML = SPICES.map((x) => `<label><input type="radio" name="pSpice" value="${x.key}" ${(prefs.spice ?? 'hot') === x.key ? 'checked' : ''}><span>${x.key === 'none' ? '🚫🌶️ ' : x.key === 'hot' ? '🌶️🌶️ ' : '🌶️ '}${x.label}</span></label>`).join('');
+}
+function readAllergyForm(): { allergies: Allergies; spice: Spice } {
+  const allergies: Allergies = {};
+  for (const a of ALLERGENS) {
+    const v = document.querySelector<HTMLInputElement>(`input[name="al-${a.key}"]:checked`)?.value as Severity | '';
+    if (v) allergies[a.key] = v;
+  }
+  return { allergies, spice: (document.querySelector<HTMLInputElement>('input[name="pSpice"]:checked')?.value as Spice) ?? 'hot' };
 }
 
 /* ================================================================ filters */
@@ -518,7 +557,9 @@ function applyFilters(list: Place[], f: Filters = filters): Place[] {
       return v == null || v <= f.maxPrice;
     })
     .filter((p) => !f.dietHide || analyses[p.id]?.diet.fits !== 'no');
-  return sortPlaces(filtered, f);
+  // Local now re-ranks the default order; an explicit sort the user picked still wins.
+  const ranked = localNow && (f.sort === 'smart' || f.sort === 'local') && f.sortDir == null ? sortLocalNow(filtered) : sortPlaces(filtered, f);
+  return indoorOn() ? indoorRank(ranked) : ranked;
 }
 
 /* ================================================================== sort */
@@ -532,7 +573,7 @@ const SORTS: { k: SortKey; icon: string; label: string; hint: string; dir: 'asc'
   { k: 'reviews', icon: '💬', label: 'Number of reviews', hint: 'How popular / proven it is', dir: 'desc', up: 'Fewest first', down: 'Most first' },
   { k: 'cheap', icon: '💸', label: 'Price per person', hint: 'AI estimate, else Google price range', dir: 'asc', up: 'Cheapest first', down: 'Priciest first' },
   { k: 'ai', icon: '🤖', label: 'AI verdict', hint: 'Must-go → skip (AI-checked places)', dir: 'desc', up: 'Skip first', down: 'Must-go first' },
-  { k: 'trust', icon: '🛡️', label: 'Review trust', hint: 'Least likely to have fake reviews', dir: 'desc', up: 'Least trusted first', down: 'Most trusted first' },
+  { k: 'trust', icon: '🛡️', label: 'Review trust', hint: 'Most trustworthy ratings first (checked score, else a guess from rating vs reviews)', dir: 'desc', up: 'Least trusted first', down: 'Most trustworthy first' },
   { k: 'closes', icon: '🌙', label: 'Closing time today', hint: 'Who stays open longest', dir: 'desc', up: 'Closes earliest', down: 'Closes latest' },
   { k: 'local', icon: '🧭', label: "Locals' favourite", hint: 'Found by Thai/Vietnamese & Chinese searches', dir: 'desc', up: 'Least local first', down: 'Most local first' },
 ];
@@ -555,9 +596,9 @@ function sortValue(p: Place, k: SortKey, ctx: MixCtx): number | null {
     case 'reviews': return p.reviews;
     case 'cheap': return priceHome(p);
     case 'ai': return analyses[p.id] ? VERDICT_RANK[analyses[p.id].verdict] ?? 1 : null;
-    case 'trust': return analyses[p.id]?.trust.score ?? null;
+    case 'trust': return trustOf(p).value;
     case 'closes': return closesAt(p);
-    case 'local': return (p.badges.includes('local') ? 1 : 0) + (p.badges.includes('zh') ? 1 : 0);
+    case 'local': return p.localScore ?? (p.badges.includes('local') ? 50 : 0) + (p.badges.includes('zh') ? 10 : 0);
     case 'mix': return mixScore(p, ctx);
   }
 }
@@ -574,7 +615,7 @@ function mixScore(p: Place, { maxPrice, minPrice, f }: MixCtx) {
     [w.near, d == null ? 0.5 : 1 - Math.min(1, d / 3000)],
     [w.cheap, pr == null || maxPrice <= minPrice ? 0.5 : 1 - (pr - minPrice) / (maxPrice - minPrice)],
     [w.ai, a ? (VERDICT_RANK[a.verdict] ?? 1) / 4 : 0.5],
-    [w.local, (p.badges.includes('local') ? 0.5 : 0) + (p.badges.includes('zh') ? 0.5 : 0)],
+    [w.local, p.localScore != null ? p.localScore / 100 : (p.badges.includes('local') ? 0.5 : 0) + (p.badges.includes('zh') ? 0.5 : 0)],
   ];
   const tw = parts.reduce((s, [x]) => s + x, 0) || 1;
   return parts.reduce((s, [x, v]) => s + x * v, 0) / tw;
@@ -691,6 +732,8 @@ function chipRow(el: HTMLElement) {
   const chips: [string, boolean, () => void][] = [
     [`${ICON.sliders} Filters${n ? ` <span class="n">${n}</span>` : ''}`, n > 0, openFilters],
     [`${ICON.sort} ${esc(sortLabel(filters))}`, filters.sort !== 'smart' || filters.sortDir != null || filters.then !== 'none', openSort],
+    ['🧭 Local now', localNow, () => { localNow = !localNow; store.set('localNow', localNow); renderAll(); }],
+    ...(indoorOn() || airHigh() || indoorMode ? [['🏠 Indoor / AC', indoorOn(), () => setIndoor(!indoorOn())] as [string, boolean, () => void]] : []),
     ['Open now', filters.open === 'now', toggle(() => (filters.open = filters.open === 'now' ? 'any' : 'now'))],
     [`${ICON.walk} ≤ ${filters.walkMin} min`, filters.distMode === 'walk', toggle(() => (filters.distMode = filters.distMode === 'walk' ? 'any' : 'walk'))],
     ['4.5★+', filters.minRating >= 4.5, toggle(() => (filters.minRating = filters.minRating >= 4.5 ? DEFAULT_FILTERS.minRating : 4.5))],
@@ -699,13 +742,14 @@ function chipRow(el: HTMLElement) {
     ['No chains', filters.chains, toggle(() => (filters.chains = !filters.chains))],
     ['Open late', filters.open === 'late', toggle(() => (filters.open = filters.open === 'late' ? 'any' : 'late'))],
   ];
+  if (places.length) chips.unshift(['🎯 Pick for me', false, openPick]);
   if (filters.cuisines.length) {
-    chips.splice(1, 0, [`${esc(filters.cuisines.slice(0, 2).join(', '))}${filters.cuisines.length > 2 ? '…' : ''} ✕`, true, toggle(() => (filters.cuisines = []))]);
+    chips.splice(places.length ? 2 : 1, 0, [`${esc(filters.cuisines.slice(0, 2).join(', '))}${filters.cuisines.length > 2 ? '…' : ''} ✕`, true, toggle(() => (filters.cuisines = []))]);
   }
   el.innerHTML = '';
   for (const [html, on, fn] of chips) {
     const b = document.createElement('button');
-    b.className = `chip${on ? ' on' : ''}`;
+    b.className = `chip${on ? ' on' : ''}${fn === openPick ? ' pick' : ''}`;
     b.innerHTML = html;
     b.onclick = fn;
     el.append(b);
@@ -925,7 +969,8 @@ function rowEl(p: Place, i?: number): HTMLElement {
       <div class="ln meta">${band.loc ? `<span class="pr">${esc(band.loc)}${band.home ? ` <small>≈ ${esc(band.home)}</small>` : ''}</span>` : ''}${d != null ? `<span class="ds">${distLabel(d)}${tripMin(d).min <= 40 ? ` <small>${metersLabel(Math.round(d / 10) * 10)}</small>` : ''}</span>` : ''}</div>
       ${open ? `<div class="ln oc"><span class="dot ${p.openNow ? 'open' : 'closed'}"></span><span class="${p.openNow ? 'open' : 'closed'}">${esc(open)}</span>${rest ? ` · ${esc(rest)}` : ''}</div>` : ''}
       ${a ? `<div class="aiv"><span class="tag v-${esc(a.verdict)}">AI · ${esc(VERDICT_LABEL[a.verdict] ?? a.verdict)}</span>${ac?.loc ? `<span class="aic">${esc(ac.loc)}${ac.home ? ` ≈ ${esc(ac.home)}` : ''} <small>pp</small></span>` : ''}</div>` : ''}
-      ${diet || badges ? `<div class="tags">${diet}${badges}</div>` : ''}
+      ${diet || badges || closedChip(p) || trustChip(p) ? `<div class="tags">${closedChip(p)}${trustChip(p)}${diet}${badges}</div>` : ''}
+      ${localNow && localWhyOf(p, curMeal()).length ? `<div class="ln why-local"><b>Why local:</b> ${esc(localWhyOf(p, curMeal()).slice(0, 3).join(' · '))}</div>` : ''}
     </div>`;
   li.onclick = (e) => {
     if ((e.target as HTMLElement).closest('.heart')) {
@@ -940,6 +985,133 @@ function rowEl(p: Place, i?: number): HTMLElement {
     openPlace(p);
   };
   return li;
+}
+
+/* ---- Local now (eat like a local) + Just pick for me ---- */
+const minuteNow = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
+const ccNow = () => (loc ? (loc.cc ?? countryAt(loc.lat, loc.lon).code) : 'TH');
+/** What locals are eating at this hour on the device clock (the traveller's phone is on local time). */
+const curMeal = (): MealNow => mealNow(ccNow(), minuteNow());
+/** Open right now: today's hours when we have them (search results can be hours old), else Google's flag. */
+function isOpenNow(p: Place): boolean | null {
+  return openAt(p, new Date().getDay(), minuteNow()) ?? p.openNow;
+}
+/** Blend: local signals (server localScore) + review-backed quality + fits the meal locals eat now + open now. */
+function localNowScore(p: Place, m: MealNow) {
+  const ls = (p.localScore ?? 30) / 100;
+  const q = p.score ? Math.min(1, Math.max(0, (p.score - 3.9) / 0.9)) : 0;
+  const open = isOpenNow(p);
+  return 0.5 * ls + 0.3 * q + 0.15 * mealFit(m.key, p) + (open === false ? -0.5 : open ? 0.05 : 0);
+}
+function sortLocalNow(list: Place[]): Place[] {
+  const m = curMeal();
+  const v = new Map(list.map((p) => [p, localNowScore(p, m)]));
+  return [...list].sort((a, b) => v.get(b)! - v.get(a)!);
+}
+/** Short evidence for "why local", plus the meal match when it is clear. */
+function localWhyOf(p: Place, m: MealNow): string[] {
+  const out = [...(p.localWhy ?? [])];
+  if (mealFit(m.key, p) === 1) out.push(`${m.label} spot`);
+  return out;
+}
+function paintLocalHint() {
+  const el = $('localHint');
+  el.hidden = !localNow;
+  if (!localNow) return;
+  const m = curMeal();
+  el.innerHTML = `<b>🧭 ${esc(m.hint)}</b><small>Ranked by local signals: local-language search, local food, realistic ratings, cheap, no chains. A heuristic, not a guarantee.</small>`;
+}
+
+const PORK_RE = /pork|หมู|\bmoo\b|moo ?kata|bacon|\bham\b|heo|lợn|char siu|叉烧|猪/i;
+const MEAT_RE = /pork|หมู|beef|เนื้อ|chicken|ไก่|bbq|barbecue|grill|steak|hot ?pot|moo ?kata|seafood|ทะเล|fish|bò|gà|heo|thịt/i;
+const SEAFOOD_RE = /seafood|ทะเล|fish|shrimp|crab|oyster|hải sản|ốc|cua|tôm/i;
+const BAR_RE = /\bbar\b|pub|brewery|beer|cocktail|wine|bia|nhậu/i;
+/** Skip places whose own name/type clashes with the diet (no menu read needed); an AI "diet ✗" always counts. */
+function dietClash(p: Place): boolean {
+  if (analyses[p.id]?.diet.fits === 'no') return true;
+  const t = [p.name, p.type, ...(p.types ?? []), p.cuisine ?? ''].join(' ');
+  const d = prefs.diet;
+  if ((d.includes('no-pork') || d.includes('halal')) && PORK_RE.test(t)) return true;
+  if ((d.includes('vegetarian') || d.includes('vegan')) && MEAT_RE.test(t) && !/vegetarian|vegan|มังสวิรัติ|เจ|chay/i.test(t)) return true;
+  if (d.includes('no-seafood') && SEAFOOD_RE.test(t)) return true;
+  if ((d.includes('no-alcohol') || d.includes('halal')) && BAR_RE.test(t)) return true;
+  return false;
+}
+
+let pickList: Place[] = [];
+let pickIdx = 0;
+let pickNote = '';
+/** Rank the current results for ONE decision: open now, within the user's walk/Grab limit, diet-safe, no chains, proven. */
+function buildPicks(): { list: Place[]; note: string } {
+  const m = curMeal();
+  const maxM = maxMetersOf(filters);
+  const limitMin = travel() === 'walk' ? 15 : 20;
+  const base = applyFilters(places).filter((p) => !isChain(p) && !dietClash(p) && p.reviews >= 30);
+  const near = (p: Place, k: number) => { const d = distOf(p); return d != null && (maxM != null ? d <= maxM * k : tripMin(d).min <= limitMin * k); };
+  const score = (p: Place) => {
+    const d = distOf(p);
+    const t = d == null ? limitMin : tripMin(d).min;
+    return localNowScore(p, m) + 0.2 * (1 - Math.min(1, t / (limitMin * 2))) + (analyses[p.id] ? ((VERDICT_RANK[analyses[p.id].verdict] ?? 1) - 2) * 0.08 : 0);
+  };
+  const rank = (l: Place[]) => l.map((p) => [p, score(p)] as const).sort((a, b) => b[1] - a[1]).map(([p]) => p);
+  const how = maxM != null ? `your ${filters.distMode === 'walk' ? `${filters.walkMin} min walk` : metersLabel(filters.meters)} limit` : `${limitMin} min ${travel() === 'walk' ? 'walk' : 'by Grab'}`;
+  let l = base.filter((p) => isOpenNow(p) === true && near(p, 1));
+  if (l.length) return { list: rank(l), note: `Open now · within ${how}` };
+  l = base.filter((p) => isOpenNow(p) !== false && near(p, 2));
+  if (l.length) return { list: rank(l), note: `Nothing confirmed open within ${how} — widened the radius; check hours` };
+  l = base.filter((p) => isOpenNow(p) !== false);
+  return { list: rank(l), note: l.length ? 'Nothing close by is open — these are farther away' : '' };
+}
+function openPick() {
+  const r = buildPicks();
+  pickList = r.list;
+  pickNote = r.note;
+  pickIdx = 0;
+  paintPick();
+  openDialog('pickDlg');
+}
+function pickReasons(p: Place, m: MealNow): string[] {
+  const out: string[] = [];
+  const a = analyses[p.id];
+  if (a) out.push(`AI check: ${VERDICT_LABEL[a.verdict] ?? a.verdict}${a.headline ? ` — ${a.headline}` : ''}`);
+  for (const w of localWhyOf(p, m)) out.push(w[0].toUpperCase() + w.slice(1));
+  if (!out.some((x) => x.includes('★')) && p.rating) out.push(`${p.rating.toFixed(1)}★ from ${p.reviews.toLocaleString()} reviews`);
+  return out.slice(0, 3);
+}
+function paintPick() {
+  const body = $('pickBody');
+  if (!places.length) { body.innerHTML = '<p class="hint">Search first (e.g. “lunch” or “street food”), then I’ll pick one.</p>'; return; }
+  if (!pickList.length) { body.innerHTML = `<p class="hint">Nothing fits right now: open, close enough, no chains${prefs.diet.length ? ' and your diet' : ''}. Loosen a filter or search something else.</p>`; return; }
+  const n = pickList.length;
+  const p = pickList[pickIdx % n];
+  const b = n > 1 ? pickList[(pickIdx + 1) % n] : null;
+  const m = curMeal();
+  const d = distOf(p);
+  const t = d != null ? tripMin(d) : null;
+  const band = priceBand(p);
+  const c = closesAt(p);
+  const open = isOpenNow(p);
+  const dir = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(p.name)}&destination_place_id=${encodeURIComponent(p.id)}&travelmode=${t?.mode === 'drive' ? 'driving' : 'walking'}`;
+  body.innerHTML = `
+    <p class="pick-note">${esc(pickNote)} · pick ${(pickIdx % n) + 1} of ${n}</p>
+    <article class="pick-card">
+      ${p.thumbnail ? `<img class="pick-ph" src="${esc(p.thumbnail)}" alt="" loading="lazy">` : '<div class="pick-ph empty">🍽️</div>'}
+      <div class="pick-bd">
+        <h3>${esc(p.name)}</h3>
+        <div class="pick-meta">${p.rating ? `<b>${p.rating.toFixed(1)}</b><span class="star">★</span> <span class="rc">(${p.reviews.toLocaleString()})</span>` : ''}${p.cuisine ? ` · ${esc(p.cuisine)}` : ''}${band.loc ? ` · ${esc(band.loc)}` : ''}</div>
+        <div class="pick-meta">${d != null ? `${distLabel(d)} <small>${metersLabel(Math.round(d / 10) * 10)} · estimate</small>` : ''}${open != null ? ` · <span class="${open ? 'open' : 'closed'}">${open ? 'Open now' : 'Closed'}${open && c != null && c > 0 ? ` till ${clockLabel(c)}` : ''}</span>` : ''}</div>
+        <ul class="pick-why">${pickReasons(p, m).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
+      </div>
+    </article>
+    <div class="pick-acts">
+      <a class="primary" id="pickGo" href="${esc(dir)}" target="_blank" rel="noopener">Go</a>
+      <button type="button" class="ghost" id="pickAi">${ICON.spark} AI check</button>
+      <button type="button" class="ghost" id="pickNext"${n > 1 ? '' : ' disabled'}>Another one</button>
+    </div>
+    ${b ? `<button type="button" class="pick-backup" id="pickBackup"><small>Backup</small><b>${esc(b.name)}</b><span>${b.rating ? `${b.rating.toFixed(1)}★` : ''}${distOf(b) != null ? ` · ${distLabel(distOf(b))}` : ''}</span></button>` : ''}`;
+  $('pickAi').onclick = () => openPlace(p);
+  $('pickNext').onclick = () => { pickIdx = (pickIdx + 1) % n; paintPick(); };
+  if (b) $('pickBackup').onclick = () => { pickIdx = (pickIdx + 1) % n; paintPick(); };
 }
 
 /* ---- table view: same list, same sort keys, one row per place ---- */
@@ -972,10 +1144,10 @@ const COLS: Col[] = [
     label: 'Closes', k: 'closes', cls: 'num',
     cell: (p) => { const c = closesAt(p); return `<span class="${p.openNow ? 'open' : p.openNow === false ? 'closed' : ''}">${c == null ? '–' : c < 0 ? 'Closed' : clockLabel(c)}</span>`; },
   },
-  { label: 'Trust', k: 'trust', cls: 'num', cell: (p) => (analyses[p.id]?.trust.score != null ? String(analyses[p.id].trust.score) : '–') },
+  { label: 'Trust', k: 'trust', cell: (p) => trustChip(p, true) },
   {
     label: 'Local', k: 'local',
-    cell: (p) => [p.badges.includes('local') ? '<span class="tag local">Local</span>' : '', p.badges.includes('zh') ? '<span class="tag zh">中文</span>' : '', p.badges.includes('hidden-gem') ? '<span class="tag gem">💎</span>' : '', p.badges.includes('few-reviews') ? '<span class="tag few">Few</span>' : ''].join('') || '<span class="mu">–</span>',
+    cell: (p) => (p.localScore != null ? `<b class="lscore" title="${esc((p.localWhy ?? []).join(' · ') || 'No local signals')}">${p.localScore}</b>` : '') + [p.badges.includes('local') ? '<span class="tag local">Local</span>' : '', p.badges.includes('zh') ? '<span class="tag zh">中文</span>' : '', p.badges.includes('hidden-gem') ? '<span class="tag gem">💎</span>' : '', p.badges.includes('few-reviews') ? '<span class="tag few">Few</span>' : ''].join('') || '<span class="mu">–</span>',
   },
 ];
 
@@ -1051,6 +1223,8 @@ function renderResults() {
     list.slice(0, 60).forEach((p, i) => ul.append(rowEl(p, i)));
   }
   paintListView();
+  paintLocalHint();
+  paintIndoorHint();
   $('resultsTable').hidden ||= !list.length;
   $('bulk').hidden = !places.length;
   $('resultCount').textContent = places.length ? `${list.length} of ${places.length} places` : '';
@@ -1115,7 +1289,9 @@ async function openPlace(p: Place) {
         <div class="meta" id="pOpen">${p.openState ? `<span class="${p.openNow ? 'open' : 'closed'}">${esc(p.openState)}</span>` : ''}</div>
         <div class="tags" style="margin-top:6px">${p.badges.map((b) => (BADGE[b] ? `<span class="tag ${BADGE[b][0]}">${BADGE[b][1]}</span>` : '')).join('')}</div>
       </div>
+      <div id="pAlert"></div>
       <div class="actions" id="pActions"></div>
+      <div id="pTrust"></div>
       <div id="pAi"></div>
       <div id="pMore"></div>
     </div>`;
@@ -1127,7 +1303,437 @@ async function openPlace(p: Place) {
   openDialog('placeDlg');
   $('placeDlg').scrollTop = 0;
 
+  renderSignals(p, analyses[p.id]?.closure, analyses[p.id]?.scam, analyses[p.id]?.hygiene);
+  trustView = { id: p.id, trust: analyses[p.id]?.trust ?? trustCache[p.id] ?? null, hist: null, rating: p.rating };
+  renderTrust(p);
+  loadSignals(p);
   await loadProfile(p);
+}
+
+/* ---- review-trust score (place block, list shield, table column, sort) ---- */
+
+type TrustLevel = 'high' | 'mixed' | 'low' | 'solid' | 'ok' | 'unknown';
+const SHIELD = '<svg class="ic shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>';
+const scoreLevel = (n: number): TrustLevel => (n >= 70 ? 'high' : n >= 45 ? 'mixed' : 'low');
+const LEVEL_WORD: Record<TrustLevel, string> = { high: 'High', mixed: 'Mixed', low: 'Low', solid: 'Solid', ok: 'OK', unknown: '?' };
+
+/** Checked score (AI check or place page) if we have one, else the server's cheap rating-vs-review-count guess. */
+function trustOf(p: Place): { level: TrustLevel; value: number | null; full: boolean; why: string } {
+  const t = analyses[p.id]?.trust ?? trustCache[p.id];
+  if (t && typeof t.score === 'number') return { level: scoreLevel(t.score), value: t.score, full: true, why: t.flags[0] ?? 'Checked: no warning signs in the ratings' };
+  const g = p.listTrust;
+  if (!g || g.level === 'unknown') return { level: 'unknown', value: null, full: false, why: g?.why ?? 'Not checked yet' };
+  // Guesses sort below/among checked scores: solid ≈ high, ok ≈ mixed, low ≈ low.
+  return { level: g.level === 'low' ? 'low' : g.level, value: g.level === 'solid' ? 70 : g.level === 'ok' ? 55 : 30, full: false, why: `Estimate: ${g.why}` };
+}
+
+function trustChip(p: Place, table = false): string {
+  const t = trustOf(p);
+  if (t.level === 'unknown') return table ? '<span class="mu">–</span>' : '';
+  if (!table && !t.full && t.level === 'ok') return ''; // keep list rows quiet when there is nothing to say
+  const txt = t.full ? String(t.value) : LEVEL_WORD[t.level] + (t.level === 'low' ? '?' : '');
+  return `<span class="tag trust-chip tc-${t.level}${t.full ? ' full' : ''}" title="${esc((t.full ? `Trust ${t.value}/100 · ` : '') + t.why)}">${SHIELD}${esc(txt)}</span>`;
+}
+
+function rememberTrust(id: string, t: FullTrust) {
+  trustCache[id] = t;
+  trustCache = Object.fromEntries(Object.entries(trustCache).slice(-300));
+  store.set('trustCache', trustCache);
+  if (places.some((x) => x.id === id)) renderResults();
+}
+
+/** What the open place page knows so far: trust arrives with signals (or the AI check), the histogram with the profile. */
+let trustView: { id: string; trust: FullTrust | null; hist: { stars: number; amount: number }[] | null; rating: number | null } = { id: '', trust: null, hist: null, rating: null };
+
+const TRUST_HOW = `A heuristic from public Google data — a warning sign, not proof. It starts at 75 and moves with what fake ratings usually look like:
+<ul><li>fewer than 30 ratings: −15</li><li>over 90% are 5★: −20</li><li>lots of 5★ and 1★ together (polarised): −15</li><li>a natural mix (50–85% 5★): +10</li><li>over half of recent 5★ from accounts with ≤2 reviews: −20 (under a quarter: +10)</li><li>a burst of text-less reviews within 2 days: −15</li><li>newest reviews 0.6★+ below the overall average: −10</li></ul>High ≥70 · Mixed 45–69 · Low &lt;45.`;
+
+function renderTrust(p: Place) {
+  const box = document.getElementById('pTrust');
+  if (!box || trustView.id !== p.id) return;
+  const t = trustView.trust;
+  const hist = (trustView.hist ?? []).filter((h) => h.stars >= 1 && h.stars <= 5);
+  const total = hist.reduce((a, h) => a + h.amount, 0);
+  const rating = trustView.rating ?? p.rating;
+  const lvl: TrustLevel = t ? scoreLevel(t.score) : 'unknown';
+  const g = p.listTrust;
+  const badge = t
+    ? `<span class="trust-badge tb-${lvl}">${SHIELD}${LEVEL_WORD[lvl]} · ${t.score}/100</span>`
+    : `<span class="trust-badge tb-pending">${SHIELD}${g && g.level !== 'unknown' ? `Estimate: ${LEVEL_WORD[g.level]}` : 'Checking…'}</span>`;
+  // One tiny stacked 5→1★ bar (the full histogram is further down the page).
+  const pcts = [5, 4, 3, 2, 1].map((st) => ({ st, pct: total ? ((hist.find((h) => h.stars === st)?.amount ?? 0) / total) * 100 : 0 }));
+  const bars = total
+    ? `<div class="trust-hist"><div class="th-bar" role="img" aria-label="${pcts.map((x) => `${Math.round(x.pct)}% ${x.st} stars`).join(', ')}">${pcts.map((x) => (x.pct ? `<i class="s${x.st}" style="width:${x.pct.toFixed(1)}%"></i>` : '')).join('')}</div>
+        <div class="th-legend">${pcts.map((x) => `<span><i class="s${x.st}"></i>${x.st}★ ${Math.round(x.pct)}%</span>`).join('')}</div></div>`
+    : '';
+  const lines: string[] = [];
+  if (t) {
+    for (const f of t.flags) lines.push(`<li class="bad">${esc(f)}</li>`);
+    if (t.newAccountShare != null && !t.flags.some((f) => f.includes('accounts with'))) lines.push(`<li>${Math.round(t.newAccountShare * 100)}% of recent 5★ come from accounts with ≤2 reviews</li>`);
+    if (t.fiveStarShare != null && !t.flags.some((f) => f.includes('% are 5★'))) lines.push(`<li>${Math.round(t.fiveStarShare * 100)}% of ${(t.ratings ?? total).toLocaleString('en')} ratings are 5★</li>`);
+    if (!t.flags.length) lines.unshift('<li class="good">No warning signs found</li>');
+  } else if (g && g.level !== 'unknown') lines.push(`<li>${esc(g.why)} <span class="mu">(from rating and review count only)</span></li>`);
+  const recent = t?.recentAvg != null && rating ? `<div class="trust-recent">Newest ${t.recentN} reviews average <b>${t.recentAvg.toFixed(1)}★</b> vs <b>${rating.toFixed(1)}★</b> overall</div>` : '';
+  const basis = t ? `<div class="small mu">Based on ${(t.ratings ?? total).toLocaleString('en')} ratings${t.recentN ? ` and the newest ${t.recentN} reviews` : ''}.</div>` : '<div class="small mu"><span class="spinner"></span> Reading the newest reviews…</div>';
+  box.innerHTML = `<section class="card trust-card">
+    <div class="trust-head"><h4>Can you trust this rating?</h4><button type="button" class="trust-info" aria-expanded="false" aria-controls="trustHow" aria-label="How this is worked out">ⓘ</button></div>
+    <div class="trust-top">${badge}${recent}</div>
+    ${bars}
+    ${lines.length ? `<ul class="trust-flags">${lines.join('')}</ul>` : ''}
+    ${basis}
+    <div class="trust-how small" id="trustHow" hidden>${TRUST_HOW}</div>
+  </section>`;
+  const btn = box.querySelector('.trust-info') as HTMLButtonElement;
+  btn.onclick = () => {
+    const how = box.querySelector('.trust-how') as HTMLElement;
+    how.hidden = !how.hidden;
+    btn.setAttribute('aria-expanded', String(!how.hidden));
+  };
+}
+
+/* ---- closure + scam signals (place page banner, list chip, "Before you go" sheet) ---- */
+
+/** List rows only know Google's own flag (no reviews there): a small chip, no extra calls. */
+function closedChip(p: Place) {
+  return /temporarily closed|permanently closed|closed permanently/i.test(p.openState ?? '') ? '<span class="tag closed-chip">Closed?</span>' : '';
+}
+
+const curCC = () => (loc ? (countryByCode(loc.cc)?.code ?? countryAt(loc.lat, loc.lon).code) : 'TH');
+
+async function loadSignals(p: Place) {
+  const r = await api<{ trust?: FullTrust; closure: Closure; scam: Scam; hygiene?: Hygiene }>(`/api/place?id=${encodeURIComponent(p.id)}&part=signals`, undefined, 60_000).catch(() => null);
+  if (r?.trust && r.trust.ratings === 0 && p.reviews >= 30) r.trust = undefined; // histogram missing: no score rather than a false "too few"
+  if (r?.trust) rememberTrust(p.id, r.trust);
+  if (r && currentPlace?.id === p.id) {
+    if (r.trust) { trustView.trust = r.trust; renderTrust(p); }
+    renderSignals(p, r.closure, r.scam, r.hygiene);
+  }
+}
+
+const fmtDate = (iso?: string) => (iso ? new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
+
+/** Only warns when there is evidence: status open/unknown and scam level none render nothing. */
+function renderSignals(p: Place, c?: Closure | null, s?: Scam | null, h?: Hygiene | null) {
+  const box = document.getElementById('pAlert');
+  if (!box) return;
+  const parts: string[] = [];
+  if (c && (c.status === 'maybe-closed' || c.status === 'closed' || c.status === 'moved')) {
+    const title = c.status === 'moved' ? 'May have moved' : c.status === 'closed' ? 'Likely closed' : 'May have closed';
+    parts.push(`<div class="sig-banner sig-${c.status}" role="alert">
+      <div class="sig-head"><span class="sig-ic" aria-hidden="true">⚠️</span><div><b>${title}</b><div class="sig-why">${c.reasons.map(esc).join(' · ')}</div></div></div>
+      <div class="sig-tip">Call or check Google Maps before you go.${c.lastReviewDate ? ` Newest review: ${esc(fmtDate(c.lastReviewDate))}.` : ''}</div>
+      ${c.evidence.length ? `<details class="sig-ev"><summary>What reviewers said (${c.evidence.length})</summary>${c.evidence.map((e) => `<blockquote>“${esc(e.quote)}”<small>${esc(fmtDate(e.date))}</small></blockquote>`).join('')}</details>` : ''}
+    </div>`);
+  }
+  if (s && s.level !== 'none') {
+    parts.push(`<div class="sig-scam${s.level === 'many' ? ' many' : ''}">
+      <h4>Scam reports</h4>
+      <div class="small">${s.count} of ${s.total} reviews from the last 2 years report ${esc(s.kinds.slice(0, 3).join(', '))}. One-off complaints can be unfair: read them and decide.</div>
+      <details class="sig-ev"><summary>Read the reports (${s.quotes.length})</summary>${s.quotes.map((q) => `<blockquote>“${esc(q.text)}”<small>${'★'.repeat(Math.max(1, Math.round(q.rating)))} · ${esc(fmtDate(q.date))}</small></blockquote>`).join('')}</details>
+    </div>`);
+  }
+  if (h && (h.level !== 'none' || h.positives.length)) parts.push(hygieneBox(h));
+  const tips = tipsFor(curCC());
+  if (tips) parts.push(`<button type="button" class="sig-tips-btn" id="pTipsBtn">🛡️ Before you go: common scams & asking the price in ${esc(tips.name)}</button>`);
+  box.innerHTML = parts.join('');
+  document.getElementById('pTipsBtn')?.addEventListener('click', () => openTips());
+  document.getElementById('pSickBtn')?.addEventListener('click', () => openSick());
+}
+
+document.getElementById('tipsOpen')?.addEventListener('click', () => openTips());
+
+/* ============================================================ show the cook */
+// Full-screen card in Thai / Vietnamese from the user's allergy & diet profile. Fixed phrases (src/lib/phrases.ts): no AI, works offline.
+
+let cookLang: CardLang = 'th';
+let cookPreview: Prefs | null = null; // what the open settings form says (before Save)
+function openCookCard(lang?: CardLang, preview: Prefs | null = null) {
+  cookPreview = preview;
+  cookLang = lang ?? (curCC() === 'VN' ? 'vi' : 'th');
+  paintCook();
+  openDialog('cookDlg');
+}
+type CookItem = { icon: string; no: boolean; cls: string; local: string[]; en: string[]; ask: { local: string; en: string } | null };
+function cookItems(lang: CardLang): CookItem[] {
+  const prefs = cookPreview ?? currentPrefs();
+  const out: CookItem[] = [];
+  const al = prefs.allergies ?? {};
+  const rank = { severe: 0, allergy: 1, avoid: 2 } as const;
+  for (const a of ALLERGENS.filter((x) => al[x.key]).sort((x, y) => rank[al[x.key]!] - rank[al[y.key]!])) {
+    const sev = al[a.key]!;
+    const ph = ALLERGEN_PHRASES[a.key];
+    out.push({
+      icon: alIcon(a.key), no: true, cls: `sev-${sev}`,
+      local: [fill(SEVERITY_LINE[sev][lang], ph.name[lang]), ph.hidden[lang]],
+      en: [fill(SEVERITY_LINE[sev].en, ph.name.en), ph.hidden.en],
+      ask: { local: fill(ASK[lang], ph.name[lang]), en: fill(ASK.en, ph.name.en) },
+    });
+  }
+  for (const d of DIET_STYLES.filter((x) => prefs.diet.includes(x.key))) {
+    const ph = DIET_PHRASES[d.key];
+    if (!ph) continue;
+    out.push({ icon: d.key === 'jay' ? '<span class="jay-flag">เจ</span>' : d.icon, no: d.key.startsWith('no-'), cls: `diet diet-${d.key}`, local: [ph.line[lang]], en: [ph.line.en], ask: { local: fill(ASK[lang], ph.name[lang]), en: fill(ASK.en, ph.name.en) } });
+  }
+  if (prefs.spice && prefs.spice !== 'hot') {
+    out.push({ icon: '🌶️', no: prefs.spice === 'none', cls: `spice spice-${prefs.spice}`, local: [SPICE_PHRASES[prefs.spice][lang]], en: [SPICE_PHRASES[prefs.spice].en], ask: null });
+  }
+  return out;
+}
+function paintCook() {
+  const lang = cookLang;
+  const L = CARD_LANGS.find((x) => x.key === lang)!;
+  $('cookLangs').innerHTML = CARD_LANGS.map((x) => `<button type="button" role="tab" aria-selected="${x.key === lang}" data-lang="${x.key}">${esc(x.label)}</button>`).join('');
+  const items = cookItems(lang);
+  const body = $('cookBody');
+  if (!items.length) {
+    body.innerHTML = `<div class="ck-empty"><p>Add your allergies, diet and spice level first. The card is then written in Thai or Vietnamese for the cook.</p><button type="button" class="primary wide" id="ckSetup">Set allergies & diet</button></div>`;
+    $('ckSetup').onclick = () => { closeDialog('cookDlg'); openPrefs(); };
+    $('cookSpeak').hidden = true;
+    return;
+  }
+  const severe = items.some((i) => i.cls === 'sev-severe');
+  const t = (k: keyof typeof CARD) => `<span lang="${L.voice}">${esc(CARD[k][lang])}</span>`;
+  const asks = items.filter((i) => i.ask);
+  body.innerHTML = `
+    <h1 class="ck-title" lang="${L.voice}">${esc(CARD.title[lang])}</h1>
+    <p class="ck-en ck-en-title">${esc(CARD.title.en)}</p>
+    ${severe ? `<div class="ck-severe"><b>⚠️ ${t('severeHead')}</b><span class="ck-en">${esc(CARD.severeHead.en)}</span></div>` : ''}
+    <ul class="ck-list">${items.map((i) => `<li class="ck-item ${i.cls}"><span class="ck-ic${i.no ? ' no' : ''}" aria-hidden="true">${i.icon}</span><div>${i.local.map((x, n) => `<p class="ck-loc${n ? ' sub' : ''}" lang="${L.voice}">${esc(x)}</p>`).join('')}<p class="ck-en">${i.en.map(esc).join(' ')}</p></div></li>`).join('')}</ul>
+    ${severe ? `<p class="ck-line"><b>${t('clean')}</b><span class="ck-en">${esc(CARD.clean.en)}</span></p>` : ''}
+    <p class="ck-line">${t('cantMake')}<span class="ck-en">${esc(CARD.cantMake.en)}</span></p>
+    <p class="ck-thanks">🙏 ${t('thanks')}<span class="ck-en">${esc(CARD.thanks.en)}</span></p>
+    ${asks.length ? `<section class="ck-ask"><h2>${t('askHead')} <span class="ck-en">${esc(CARD.askHead.en)}</span></h2>
+      ${asks.map((i, n) => `<div class="ck-q"><p><span lang="${L.voice}">${esc(i.ask!.local)}</span><span class="ck-en">${esc(i.ask!.en)}</span></p><div class="ck-yn" role="group"><button type="button" class="yes" data-q="${n}"><b lang="${L.voice}">${esc(CARD.yes[lang])}</b><small>${CARD.yes.en}</small></button><button type="button" class="no" data-q="${n}"><b lang="${L.voice}">${esc(CARD.no[lang])}</b><small>${CARD.no.en}</small></button></div></div>`).join('')}
+    </section>` : ''}`;
+  paintSpeak();
+}
+/** A th-TH / vi-VN voice, or null (no speechSynthesis, headless, or no voice installed). */
+function cookVoice(): SpeechSynthesisVoice | null {
+  try {
+    if (!('speechSynthesis' in window)) return null;
+    const want = CARD_LANGS.find((x) => x.key === cookLang)!.voice.toLowerCase();
+    return speechSynthesis.getVoices().find((v) => v.lang.toLowerCase().replace('_', '-').startsWith(want.slice(0, 2)) && v.lang.toLowerCase().replace('_', '-') === want)
+      ?? speechSynthesis.getVoices().find((v) => v.lang.toLowerCase().startsWith(want.slice(0, 2))) ?? null;
+  } catch {
+    return null;
+  }
+}
+function paintSpeak() {
+  const b = document.getElementById('cookSpeak');
+  if (b) b.hidden = !cookVoice();
+}
+try { if ('speechSynthesis' in window) speechSynthesis.addEventListener?.('voiceschanged', paintSpeak); } catch { /* no speech */ }
+$('cookSpeak').onclick = () => {
+  const v = cookVoice();
+  if (!v) return paintSpeak();
+  try {
+    speechSynthesis.cancel();
+    const text = [CARD.title[cookLang], ...cookItems(cookLang).flatMap((i) => i.local), CARD.cantMake[cookLang], CARD.thanks[cookLang]].join('. ');
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = v;
+    u.lang = v.lang;
+    u.rate = 0.9;
+    speechSynthesis.speak(u);
+  } catch { /* ignore */ }
+};
+$('cookLangs').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-lang]');
+  if (!b) return;
+  cookLang = b.dataset.lang as CardLang;
+  try { speechSynthesis?.cancel(); } catch { /* ignore */ }
+  paintCook();
+});
+// the cook taps Yes / No: highlight the answer for that question
+$('cookBody').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>('.ck-yn button');
+  if (!b) return;
+  b.parentElement!.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+});
+$('cookClose').onclick = () => closeDialog('cookDlg');
+const currentPrefs = () => prefs;
+$('cookDlg').addEventListener('close', () => { cookPreview = null; try { speechSynthesis?.cancel(); } catch { /* ignore */ } });
+document.getElementById('cookOpen')?.addEventListener('click', () => {
+  // the card shows what is in the form right now (even before Save)
+  openCookCard(undefined, { ...prefs, diet: [...document.querySelectorAll<HTMLInputElement>('#dietChecks input:checked')].map((i) => i.value), ...readAllergyForm() });
+});
+// chat answers link the card as [..](/#card): open it in place instead of a new tab
+document.addEventListener('click', (e) => {
+  const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('a[href="/#card"], a[href="#card"]');
+  if (!a) return;
+  e.preventDefault();
+  openCookCard();
+});
+
+function openTips() {
+  const t = tipsFor(curCC()) ?? tipsFor('TH')!;
+  $('tipsBody').innerHTML = `<p class="hint">General patterns travellers report in ${esc(t.name)}, not about any one place.</p>
+    <ul class="tips-list">${t.tips.map((x) => `<li><b>${esc(x.title)}</b><span>${esc(x.text)}</span></li>`).join('')}</ul>
+    <h3>Ask the price first</h3>
+    <ul class="phrases">${t.phrases.map((x) => `<li><span class="en">${esc(x.en)}</span><span class="loc">${esc(x.local)}</span><small>${esc(x.say)}</small></li>`).join('')}</ul>`;
+  openDialog('tipsDlg');
+}
+
+/* ---- food safety: review signals, "I got sick" sheet (static parts work offline), nearby pharmacies ---- */
+
+function hygieneBox(h: Hygiene) {
+  const pos = h.positives.length
+    ? `<div class="hyg-pos">${h.positives.map((x) => `<span class="tag gem">✓ ${esc(x.label)}${x.count ? ` · ${x.count} reviews` : ' · on Google'}</span>`).join('')}</div>`
+    : '';
+  const bad = h.level !== 'none'
+    ? `<div class="small">${h.count} of ${h.total} reviews from the last 2 years mention ${esc(h.kinds.slice(0, 3).join(', '))}. Stomach bugs have many causes: read them and decide.</div>
+      <details class="sig-ev"><summary>Read the reports (${h.quotes.length})</summary>${h.quotes.map((q) => `<blockquote>“${esc(q.text)}”<small>${'★'.repeat(Math.max(1, Math.round(q.rating)))} · ${esc(fmtDate(q.date))}</small></blockquote>`).join('')}</details>`
+    : '<div class="small">No recent reviews mention getting sick. Positive signals from 4–5★ reviews:</div>';
+  return `<div class="sig-hyg${h.level === 'many' ? ' many' : h.level === 'none' ? ' ok' : ''}">
+    <h4>${h.level === 'none' ? '🧼 Hygiene signals' : '🤢 Food-safety reports'}</h4>${bad}${pos}
+    <button type="button" class="link-btn" id="pSickBtn">🤒 Got sick? What to do, pharmacy phrases, numbers</button>
+  </div>`;
+}
+
+type HealthRow = { id: string; kind: string; name: string; local?: string; km: number; walkMin: number; grabMin: number; timeSource: string; hours?: string; phone?: string; emergency?: boolean; maps: string; directions: string };
+type NearbyHealth = { pharmacies: HealthRow[]; doctors: HealthRow[] };
+
+document.getElementById('sickOpen')?.addEventListener('click', () => openSick());
+
+function openSick() {
+  const g = healthFor(curCC()) ?? healthFor('TH')!;
+  const li = (a: string[]) => a.map((x) => `<li>${esc(x)}</li>`).join('');
+  $('sickBody').innerHTML = `
+    <div class="sick-call">${g.numbers.map((n) => `<a class="sick-num" href="tel:${esc(n.num)}"><b>${esc(n.num)}</b><small>${esc(n.label)}</small></a>`).join('')}</div>
+    <h3>Right now</h3>
+    <ul class="sick-list">${li(SICK_NOW)}</ul>
+    <p class="sick-ors">🧂 ${esc(g.ors)}</p>
+    <h3>Show this at the pharmacy</h3>
+    <p class="hint">Tap a phrase to show it big.</p>
+    <ul class="phrases sick-phrases">${g.phrases.map((x) => `<li tabindex="0" role="button"><span class="en">${esc(x.en)}</span><span class="loc">${esc(x.local)}</span><small>${esc(x.say)}</small></li>`).join('')}</ul>
+    <h3>Nearest pharmacies & hospitals</h3>
+    <div id="sickNearby"></div>
+    <h3>See a doctor if</h3>
+    <ul class="sick-list warn">${li(SEE_DOCTOR)}</ul>
+    <details class="sick-tips"><summary>Eating safely in ${esc(g.name)}: ice, fruit, water, street food</summary>
+      <ul class="tips-list">${g.tips.map((t) => `<li><b>${t.icon} ${esc(t.title)}</b><span>${esc(t.text)}</span></li>`).join('')}</ul>
+    </details>
+    <p class="hint">General travel advice, not medical advice. In an emergency call ${esc(g.numbers[0].num)}.</p>`;
+  for (const el of $('sickBody').querySelectorAll<HTMLElement>('.sick-phrases li')) {
+    const t = () => el.classList.toggle('big');
+    el.onclick = t;
+    el.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); t(); } };
+  }
+  openDialog('sickDlg');
+  loadNearbyHealth();
+}
+
+function healthRowsHtml(title: string, rows: HealthRow[]) {
+  if (!rows.length) return '';
+  const t = travel();
+  return `<h4 class="sick-h4">${title}</h4><ul class="sick-places">${rows.map((r) => {
+    const time = t === 'drive' ? `${ICON.car} ~${r.grabMin} min` : t === 'both' ? `${ICON.walk} ${r.walkMin} min · ${ICON.car} ~${r.grabMin} min` : `${ICON.walk} ${r.walkMin} min${r.walkMin > 25 ? ` · ${ICON.car} ~${r.grabMin} min` : ''}`;
+    return `<li><div><b>${esc(r.name)}</b>${r.local ? ` <small class="muted">${esc(r.local)}</small>` : ''}
+      <div class="small">${r.kind === 'hospital' ? 'Hospital' : r.kind === 'clinic' ? 'Clinic' : 'Pharmacy'}${r.emergency ? ' · ER' : ''} · ${time}${r.timeSource === 'estimate' ? ' (approx.)' : ''} · ${r.km.toFixed(1)} km</div>
+      ${r.hours ? `<div class="small muted">${esc(r.hours)}</div>` : ''}</div>
+      <div class="sick-acts"><a class="pill" href="${esc(r.directions)}" target="_blank" rel="noopener">Directions</a>${r.phone ? `<a class="pill" href="tel:${esc(r.phone.replace(/[^\d+]/g, ''))}">Call</a>` : ''}</div></li>`;
+  }).join('')}</ul>`;
+}
+
+async function loadNearbyHealth() {
+  const box = document.getElementById('sickNearby');
+  if (!box) return;
+  if (!loc) { box.innerHTML = '<p class="hint">Set your location (top left) to see the nearest ones.</p>'; return; }
+  const k = `${loc.lat.toFixed(3)},${loc.lon.toFixed(3)}`;
+  const prev = store.get<{ k: string; at: number; d: NearbyHealth } | null>('nearbyHealth', null);
+  const paint = (d: NearbyHealth, note = '') => {
+    box.innerHTML = `${healthRowsHtml('Pharmacies', d.pharmacies)}${healthRowsHtml('Hospitals & clinics', d.doctors)}${!d.pharmacies.length && !d.doctors.length ? '<p class="hint">None found within 3 km on OpenStreetMap. Ask your hotel or call the number above.</p>' : ''}
+      <p class="hint">From OpenStreetMap (within 3 km), may be incomplete; hours can be out of date.${note}</p>`;
+  };
+  if (prev?.k === k) paint(prev.d, navigator.onLine ? '' : ' Saved list (you are offline).');
+  if (!navigator.onLine) { if (prev?.k !== k) box.innerHTML = '<p class="hint">You are offline: the list of nearby places loads when you are back online. Tips, phrases and numbers above work offline.</p>'; return; }
+  if (prev?.k !== k) box.innerHTML = '<p class="muted"><span class="spinner"></span> Finding pharmacies & hospitals near you…</p>';
+  try {
+    const d = await api<NearbyHealth>(`/api/nearby-health?lat=${loc.lat}&lon=${loc.lon}`, undefined, 40_000);
+    store.set('nearbyHealth', { k, at: Date.now(), d });
+    if (document.getElementById('sickNearby') === box) paint(d);
+  } catch (e: any) {
+    if (prev?.k !== k) box.innerHTML = `<p class="hint">Could not load nearby places: ${esc(e?.message ?? String(e))}</p>`;
+  }
+}
+
+/* ---- air quality chip (Explore header) + Indoor / AC mode ---- */
+
+type Air = { aqi: number; pm25: number | null; band: string; label: string; time: string };
+let air: Air | null = store.get<{ k: string; at: number; a: Air } | null>('air', null)?.a ?? null;
+let indoorMode: boolean = store.get('indoorMode', false);
+let airLoading = '';
+
+async function loadAir() {
+  if (!loc || !key) return renderAirChip();
+  const k = `${loc.lat.toFixed(2)},${loc.lon.toFixed(2)}`;
+  const prev = store.get<{ k: string; at: number; a: Air } | null>('air', null);
+  if (prev?.k === k) air = prev.a;
+  else air = null;
+  renderAirChip();
+  if ((prev?.k === k && Date.now() - prev.at < 30 * 60_000) || airLoading === k || !navigator.onLine) return;
+  airLoading = k;
+  try {
+    const r = await api<{ air: Air | null }>(`/api/air?lat=${loc.lat}&lon=${loc.lon}`, undefined, 15_000);
+    if (r.air) { air = r.air; store.set('air', { k, at: Date.now(), a: r.air }); }
+  } catch { /* chip stays hidden: never show a guess */ }
+  airLoading = '';
+  renderAirChip();
+  renderAll();
+}
+
+const airHigh = () => !!air && air.aqi >= 101;
+
+function renderAirChip() {
+  const b = document.getElementById('aqiBtn');
+  if (!b) return;
+  b.hidden = !air;
+  if (!air) return;
+  b.className = `pill aqi aqi-${air.band}`;
+  b.innerHTML = `<span class="aqi-dot" aria-hidden="true"></span>AQI ${air.aqi}`;
+  b.setAttribute('aria-label', `Air quality ${air.aqi}, ${air.label}. Details`);
+}
+document.getElementById('aqiBtn')?.addEventListener('click', () => openAir());
+
+function openAir() {
+  if (!air) return;
+  const when = air.time ? new Date(air.time).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : '';
+  $('airBody').innerHTML = `
+    <div class="aqi-big aqi-${air.band}"><b>${air.aqi}</b><div><span>${esc(air.label)}</span><small>US AQI${air.pm25 != null ? ` · PM2.5 ${air.pm25} µg/m³` : ''}${when ? ` · ${when} local` : ''}</small></div></div>
+    <div class="aqi-scale" aria-hidden="true"><i class="aqi-good">0–50</i><i class="aqi-moderate">51–100</i><i class="aqi-sensitive">101–150</i><i class="aqi-unhealthy">151–200</i><i class="aqi-very-unhealthy">201+</i></div>
+    <ul class="tips-list">${AQI_TIPS.map((t) => `<li><span>${esc(t)}</span></li>`).join('')}</ul>
+    <label class="switch"><input type="checkbox" id="indoorToggle" ${indoorMode ? 'checked' : ''} /> <span>🏠 Prefer indoor / AC places in Explore</span></label>
+    <p class="hint">A guess from Google's category and name: hides markets, street stalls, rooftops and gardens, and lists cafés, malls and restaurants first. Check photos to be sure.${airHigh() ? ' On while AQI is over 100 unless you turn it off.' : ''}</p>
+    <p class="hint">Open-Meteo model estimate for your area (~2 km), not a street sensor. Updates every 30 min.</p>`;
+  const t = $('indoorToggle') as HTMLInputElement;
+  t.onchange = () => setIndoor(t.checked);
+  openDialog('airDlg');
+}
+
+/** Effective mode: the user's toggle, or automatically on when AQI ≥ 101 (until they turn it off for this reading). */
+function indoorOn() {
+  const off = store.get<string>('indoorOff', '');
+  return indoorMode || (airHigh() && off !== airKey());
+}
+const airKey = () => (air ? `${air.time}|${loc?.lat.toFixed(2)}` : '');
+function setIndoor(on: boolean) {
+  if (airHigh()) {
+    store.set('indoorOff', on ? '' : airKey());
+    if (!on) indoorMode = false;
+  } else indoorMode = on;
+  store.set('indoorMode', indoorMode);
+  renderAll();
+}
+/** Hides likely-outdoor places, then lists likely-indoor ones first (order kept within each group). */
+function indoorRank(list: Place[]): Place[] {
+  const g = list.map((p) => ({ p, v: indoorGuess(p) })).filter((x) => x.v !== false);
+  return [...g.filter((x) => x.v === true), ...g.filter((x) => x.v == null)].map((x) => x.p);
+}
+function paintIndoorHint() {
+  const el = document.getElementById('indoorHint');
+  if (!el) return;
+  el.hidden = !indoorOn() || !places.length;
+  if (el.hidden) return;
+  el.innerHTML = `<b>🏠 Indoor / AC first${airHigh() ? ` · AQI ${air!.aqi}` : ''}</b><small>A guess from Google's category and name: markets, street stalls, rooftops and gardens are hidden. Not a guarantee.</small>`;
 }
 
 /** Photos, hours, menu & reviews from Google. Can be slow (the scraper sometimes takes 30 s+), so say so and allow a retry. */
@@ -1141,6 +1747,7 @@ async function loadProfile(p: Place) {
     const pr = await api<Profile>(`/api/place?id=${encodeURIComponent(p.id)}`, undefined, 60_000);
     clearTimeout(slow);
     if (currentPlace?.id !== p.id) return;
+    if (trustView.id === p.id) { trustView.hist = pr.histogram ?? null; trustView.rating = pr.rating ?? p.rating; renderTrust(p); }
     renderProfile(p, pr);
     const r = await api<{ reviews: NonNullable<Profile['reviewList']> }>(`/api/place?id=${encodeURIComponent(p.id)}&part=reviews`).catch(() => null);
     if (currentPlace?.id !== p.id) return;
@@ -1166,10 +1773,12 @@ function renderActions(p: Place, pr: Profile | null) {
     pr?.phone ? `<a class="act" href="tel:${esc(pr.phone.replace(/\s/g, ''))}"><span class="bubble">${ICON.phone}</span>Call</a>` : '',
     web ? `<a class="act" href="${esc(web)}" target="_blank" rel="noopener"><span class="bubble">${ICON.globe}</span>Website</a>` : '',
     `<a class="act" href="${esc(maps)}" target="_blank" rel="noopener"><span class="bubble">${ICON.pin}</span>Google</a>`,
+    `<button class="act" id="aCook"><span class="bubble" aria-hidden="true">🪪</span>Cook card</button>`,
     `<button class="act" id="aShare"><span class="bubble">${ICON.share}</span>Share</button>`,
   ].filter(Boolean);
   $('pActions').innerHTML = items.join('');
   $('aAi').onclick = () => runAi(p);
+  $('aCook').onclick = () => openCookCard();
   const share = document.getElementById('aShare');
   if (share) share.onclick = async () => {
     if (navigator.share) await navigator.share({ title: p.name, url: maps }).catch(() => {});
@@ -1208,7 +1817,8 @@ async function runAi(p: Place) {
     analyses[p.id] = a;
     analyses = Object.fromEntries(Object.entries(analyses).slice(-120));
     store.set('analyses', analyses);
-    if (currentPlace?.id === p.id) renderAiBlock(p);
+    if (a.trust) rememberTrust(p.id, a.trust);
+    if (currentPlace?.id === p.id) { if (a.trust) { trustView.trust = a.trust; renderTrust(p); } renderAiBlock(p); if (a.closure || a.scam || a.hygiene) renderSignals(p, a.closure, a.scam, a.hygiene); }
     renderAll();
   } catch (e: any) {
     if (currentPlace?.id === p.id) {
@@ -1284,9 +1894,24 @@ function pricedList(items: Priced[], cur: string) {
   return items.length ? `<ul class="ul">${items.map((i) => `<li>${esc(i.name)}${i.price != null ? ` · ${both(i.price, cur)}` : ''}</li>`).join('')}</ul>` : '';
 }
 
+/** One menu line: allergen chips (listed solid, likely dashed) and, if it clashes with the profile, a red "contains / likely contains" line. */
+function menuRow(i: Analysis['menu']['items'][number], c: ReturnType<typeof conflictsFor>, cur: string) {
+  const shown = [...i.tags.filter((t) => TAG_LABEL[t]).map((t) => [t, false] as const), ...(i.likely ?? []).filter((t) => TAG_LABEL[t] && !i.tags.includes(t)).map((t) => [t, true] as const)].slice(0, 7);
+  const other = i.tags.filter((t) => !TAG_LABEL[t]).slice(0, 1);
+  const cls = c.contains.length ? 'mx-bad' : c.likely.length ? 'mx-likely' : '';
+  const why = [c.contains.length ? `Contains ${c.contains.join(', ')}` : '', c.likely.length ? `likely contains ${c.likely.join(', ')}` : ''].filter(Boolean).join(' · ');
+  return `<li class="${cls}" data-s="${esc((i.name + ' ' + [...i.tags, ...(i.likely ?? [])].join(' ')).toLowerCase())}"><span>${esc(i.name)}
+    ${shown.length || other.length ? `<span class="mchips">${other.map((t) => `<span class="mchip">${esc(t)}</span>`).join('')}${shown.map(([t, l]) => `<span class="mchip${l ? ' likely' : ''}" title="${l ? 'likely (usual recipe, not on the menu)' : 'listed on the menu'}">${esc(TAG_LABEL[t])}${l ? '?' : ''}</span>`).join('')}</span>` : ''}
+    ${why ? `<span class="mx-why">${c.severe ? '⚠️ ' : ''}${esc(why[0].toUpperCase() + why.slice(1))}</span>` : ''}${c.spicy ? `<span class="mx-spicy">🌶️ Spicy: ask for ไม่เผ็ด</span>` : ''}</span><span class="price">${i.price != null ? both(i.price, cur) : ''}</span></li>`;
+}
+
 function renderAnalysis(box: HTMLElement, a: Analysis) {
   const cur = a.currency;
-  const bad = new Set(prefs.diet.flatMap((d) => TAG_FOR_DIET[d] ?? []));
+  const prof = { diet: prefs.diet, allergies: prefs.allergies ?? {}, spice: prefs.spice };
+  const rows = a.menu.items.map((i) => ({ i, c: conflictsFor(prof, i.tags, i.likely ?? []) }));
+  const nClash = rows.filter(({ c }) => c.contains.length || c.likely.length).length;
+  const sev = severeOnes(prof);
+  const spiceNote = (prefs.spice === 'none' || prefs.spice === 'mild') && curCC() === 'TH' && !a.diet.warnings?.some((w) => /spicy/i.test(w));
   const dietIcon = ({ yes: '✅', partly: '⚠️', no: '⛔', unknown: '❔' } as Record<string, string>)[a.diet.fits] ?? '❔';
   const typicalHome = toHome(a.cost.typical, cur);
   const photos = a.photos.visitors.slice(0, 10);
@@ -1297,9 +1922,13 @@ function renderAnalysis(box: HTMLElement, a: Analysis) {
       <div><span class="big2">${a.cost.typical ? money(a.cost.typical, cur) : '?'}</span><span class="home">${typicalHome != null && cur !== prefs.homeCurrency ? `≈ ${money(typicalHome, prefs.homeCurrency)}` : ''}</span></div>
       <div class="small">Range ${money(a.cost.low, cur)}–${money(a.cost.high, cur)}${a.cost.includesExtras ? ' · incl. service & VAT' : ''}${a.cost.extrasNote ? ` · ${esc(a.cost.extrasNote)}` : ''}</div>
       ${a.cost.typicalOrder.length ? `<div class="small">Typical order: ${a.cost.typicalOrder.map((i) => `${esc(i.name)}${i.price ? ` ${money(i.price, cur)}` : ''}`).join(', ')}</div>` : ''}
+      ${a.priceLevel ? `<div class="small price-level${a.priceLevel.ratio >= 1.5 ? ' pl-high' : ''}" title="${esc(a.priceLevel.examples.map((x) => `${x.name}: ${money(x.price, cur)} (typical local ${money(x.typical, cur)})`).join('\n'))}">⚖️ ${esc(a.priceLevel.label)} · ${a.priceLevel.matched} dishes compared</div>` : ''}
     </div>
-    ${prefs.diet.length ? `<div><h4>Your diet</h4><div class="diet-${a.diet.fits}">${dietIcon} ${esc(a.diet.note)}</div>
-      ${a.diet.safe.length ? `<div class="small" style="margin-top:6px">Safe picks</div>${pricedList(a.diet.safe.slice(0, 6), cur)}` : ''}
+    ${hasProfile(prof) ? `<div><h4>Your diet & allergies</h4><div class="diet-${a.diet.fits}">${dietIcon} ${esc(a.diet.note)}</div>
+      ${a.diet.warnings?.length ? `<ul class="al-warn">${a.diet.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+      ${spiceNote ? `<ul class="al-warn"><li>In Thailand "not spicy" usually still means a bit spicy. Show your card: ไม่เผ็ดเลย (not spicy at all).</li></ul>` : ''}
+      ${a.diet.safe.length ? `<div class="small" style="margin-top:6px">${sev.length ? 'Lower-risk picks (still ask the cook)' : 'Safe picks'}</div>${pricedList(a.diet.safe.slice(0, 6), cur)}` : ''}
+      ${Object.keys(prof.allergies).length || prof.diet.length ? `<button type="button" class="ghost cook-inline" data-cook="1">🪪 Show the cook card</button>` : ''}
       ${a.diet.avoid.length ? `<div class="small diet-no">Avoid: ${a.diet.avoid.map(esc).join(', ')}</div>` : ''}</div>` : ''}
     ${lastQuery ? `<div><h4>Fits “${esc(lastQuery)}” · ${a.match.score}/100</h4><div class="meter"><i style="width:${a.match.score}%"></i></div><div class="small">${esc(a.match.note)}</div>${pricedList(a.match.items.slice(0, 4), cur)}</div>` : ''}
     ${a.mustOrder.length ? `<div><h4>Order this</h4><ul class="ul">${a.mustOrder.map((m) => `<li><b>${esc(m.name)}</b>${m.price != null ? ` · ${both(m.price, cur)}` : ''}<div class="small">${esc(m.why)}</div></li>`).join('')}</ul></div>` : ''}
@@ -1309,11 +1938,13 @@ function renderAnalysis(box: HTMLElement, a: Analysis) {
     ${a.redFlags.length ? `<div><h4>Red flags</h4><ul class="ul">${a.redFlags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
     ${a.goodToKnow.length ? `<div><h4>Good to know</h4><ul class="ul">${a.goodToKnow.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
     ${photos.length ? `<div><h4>Visitors' photos</h4><div class="strip">${photos.map((u) => `<img src="${esc(u)}" loading="lazy" alt="">`).join('')}</div></div>` : ''}
-    ${a.menu.items.length ? `<details><summary>Full menu · ${a.menu.items.length} items</summary>
+    ${a.menu.items.length ? `<details${nClash && hasProfile(prof) ? ' open' : ''}><summary>Full menu · ${a.menu.items.length} items${nClash ? ` · <span class="mx-count">${nClash} clash with your profile</span>` : ''}</summary>
       ${a.menu.priceNotes ? `<div class="small">${esc(a.menu.priceNotes)}</div>` : ''}
       <input class="menu-search" placeholder="Search the menu: chocolate, coffee, chicken…">
-      <ul class="menu-list">${a.menu.items.map((i) => `<li class="${i.tags.some((t) => bad.has(t)) ? 'bad' : ''}" data-s="${esc((i.name + ' ' + i.tags.join(' ')).toLowerCase())}"><span>${esc(i.name)}${i.tags.slice(0, 3).map((t) => `<span class="mtag">${esc(t)}</span>`).join('')}</span><span class="price">${i.price != null ? both(i.price, cur) : ''}</span></li>`).join('')}</ul></details>` : ''}
+      ${nClash ? `<div class="small mx-legend"><span class="mchip">listed</span> on the menu · <span class="mchip likely">likely</span> usual recipe, not on the menu (estimate)</div>` : ''}
+      <ul class="menu-list">${rows.map(({ i, c }) => menuRow(i, c, cur)).join('')}</ul></details>` : ''}
     <div class="small">AI cost of this check: $${a.costUsd.toFixed(3)}</div>`;
+  box.querySelector<HTMLButtonElement>('[data-cook]')?.addEventListener('click', () => openCookCard());
   const ms = box.querySelector('.menu-search') as HTMLInputElement | null;
   ms?.addEventListener('input', () => {
     const q = ms.value.toLowerCase();
@@ -2177,9 +2808,16 @@ $('chat').addEventListener('click', (e) => {
   if (p) openPlace(p);
 });
 $('askAttach').onclick = () => ($('askFile') as HTMLInputElement).click();
+let billAutoSend = false;
+($('askFile') as HTMLInputElement).addEventListener('cancel', () => (billAutoSend = false));
 ($('askFile') as HTMLInputElement).onchange = (e) => {
   const inp = e.target as HTMLInputElement;
-  if (inp.files) addFiles(inp.files).finally(() => (inp.value = ''));
+  const auto = billAutoSend;
+  billAutoSend = false;
+  if (inp.files) addFiles(inp.files).finally(() => {
+    inp.value = '';
+    if (auto && pending.length) $<HTMLFormElement>('askForm').requestSubmit();
+  });
 };
 askInput.onpaste = (e) => {
   const fs = [...(e.clipboardData?.files ?? [])];
@@ -2323,7 +2961,9 @@ function stopDictation(discard = false) {
 /* empty chat: starter cards built from the time of day, the city and the user's diet */
 const STARTERS = new Map<string, string>();
 function dietWords() {
-  return prefs.diet.map((d) => DIETS.find((x) => x[0] === d)?.[1].replace(/^[^\p{L}]+/u, '').toLowerCase()).filter(Boolean).join(', ');
+  const al = ALLERGENS.filter((a) => prefs.allergies?.[a.key]).map((a) => { const s = prefs.allergies![a.key]; return s === 'avoid' ? `no ${a.label.toLowerCase()}` : `${s === 'severe' ? 'severe ' : ''}${a.label.toLowerCase()} allergy`; });
+  const sp = prefs.spice === 'none' ? ['not spicy'] : prefs.spice === 'mild' ? ['mild spice'] : [];
+  return [...prefs.diet.map((d) => DIETS.find((x) => x[0] === d)?.[1].replace(/^[^\p{L}]+/u, '').toLowerCase()), ...al, ...sp].filter(Boolean).join(', ');
 }
 function paintStarters() {
   const h = new Date().getHours();
@@ -2333,11 +2973,15 @@ function paintStarters() {
   const diet = dietWords();
   const cards: [string, string, string, string, string][] = [
     ['meal', icon, `${meal[0].toUpperCase()}${meal.slice(1)} near me, open now`, diet ? `${diet} · ${where}` : where, `Best ${meal} near me ${where} that's open now${diet ? ` (${diet})` : ''}. Give me 3 options with the price per person.`],
+    ['pick', '🎯', 'Just pick for me', 'One place + a backup, no list', `Just pick for me: ONE place near me ${where} to eat now (open now, where locals go${diet ? `, ${diet}` : ''}). Commit to one and give one backup — no list.`],
     ['local', '🥘', 'Must-try local dishes', `What ${city || 'this place'} is known for`, `What are the must-try local dishes ${where}, and where near me do they do them best${diet ? ` (${diet})` : ''}?`],
     ['plan', '🗺️', "Plan tomorrow's food day", 'A printable guide with photos', `Plan tomorrow's food day ${where} as a printable guide with photos${diet ? ` (${diet})` : ''}.`],
+    ['card', '🪪', 'Show the cook my card', 'Allergies & diet in Thai / Vietnamese', ''],
     ['traps', '⚠️', 'Scams & tourist traps', `What to avoid ${where}`, `Any food scams or tourist traps to avoid ${where}?`],
+    ['sick', '🤒', 'I got sick', 'What to do, pharmacy, is ice safe?', `I think I got food poisoning ${where}. What should I do now, and is the ice / street food here safe?`],
     ['link', '📍', 'Paste a Google Maps link', 'Is it worth it? Real prices', ''],
     ['menu', '📷', 'Send a menu photo', 'What to order & cost per person', ''],
+    ['bill', '🧾', 'Check a bill', 'Fair price? Right charges? Tip?', ''],
   ];
   STARTERS.clear();
   cards.forEach(([k, , , , p]) => STARTERS.set(k, p));
@@ -2351,6 +2995,13 @@ function fillBox(text: string) {
 }
 async function useStarter(b: HTMLButtonElement) {
   const k = b.dataset.k!;
+  if (k === 'card') return openCookCard();
+  if (k === 'bill') {
+    // photo of the bill → sent straight away with the prompt (see the askFile onchange)
+    fillBox('Check this bill: is it fair, are the charges right, should I tip?');
+    billAutoSend = true;
+    return ($('askFile') as HTMLInputElement).click();
+  }
   if (k === 'menu') {
     const diet = dietWords();
     fillBox(`What should I order here? Price per person in ${prefs.homeCurrency}${diet ? ` (${diet})` : ''}.`);

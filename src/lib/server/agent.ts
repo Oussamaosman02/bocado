@@ -2,6 +2,8 @@ import { chatStream, chatJson, untrusted, UNTRUSTED_RULE, type Msg, type ToolDef
 import { modelFor } from './models';
 import { searchPlaces, placeDetails, placeReviews, resolveCountry, mapsLink } from './places';
 import type { Country } from '../countries';
+import { normalizeProfile, profileText, severeOnes } from '../dishes';
+import { mealNow, localMinutes } from '../meals';
 import { analyzePlace, type Prefs } from './analyze';
 import { monidRun } from './monid';
 import { xiaohongshu } from './places';
@@ -12,8 +14,11 @@ import { env } from './env';
 import { generateImage } from './images';
 import { saveDoc, safeImage, type DocSection } from './docs';
 import { routeTimes } from './routes';
+import { checkBill } from './fairprice';
 import { isMapsLink, resolveMapsLink, readUrl, readFiles, type Attachment } from './web';
 import { FU_RE, maybeFollowups, splitFollowups } from '../followups';
+import { tipsDigest } from '../scams';
+import { airQuality, airFact, type Air } from './air';
 
 export type AgentEvent =
   | { t: 'status'; text: string }
@@ -118,6 +123,10 @@ const TOOLS: ToolDef[] = [
     to: { type: 'array', items: { type: 'string' }, description: 'place_ids from search_places/open_link (max 15)' },
     modes: { type: 'array', items: { type: 'string', enum: ['walk', 'drive'] }, description: "Omit to use the user's Getting around setting" },
   }, ['from', 'to']),
+  fn('check_bill', 'Check a restaurant bill/receipt or a price the user paid: reads the attached bill photo (or the text), recomputes every sum server-side, flags arithmetic errors, double service charge, wrong VAT, extras on "net" prices, card fees, and compares each item to a typical local price range (estimate). Returns tipping advice for the country. Cheap, ~5-15 s.', {
+    text: { type: 'string', description: 'What the user typed about the bill/prices, e.g. "we paid 1,200 for 2 pad thai and 2 beers". Omit if only a photo.' },
+    place_name: { type: 'string' },
+  }),
 ];
 
 const STATUS: Record<string, (a: any) => string> = {
@@ -132,12 +141,14 @@ const STATUS: Record<string, (a: any) => string> = {
   generate_image: (a) => (a.kind === 'infographic' ? '📊 Designing an infographic…' : '🎨 Generating an image…'),
   create_document: (a) => `✍️ Writer agent drafting “${a.title}”…`,
   route_times: () => '🗺️ Measuring walking & driving times…',
+  check_bill: () => '🧾 Checking the bill: maths, charges, fair prices…',
 };
 
-function systemPrompt(i: AgentInput, c: Country, fx: number | null) {
+function systemPrompt(i: AgentInput, c: Country, fx: number | null, air: Air | null = null) {
   return `You are Bocado, a sharp, honest food & travel scout for a traveller from Europe (home currency ${i.prefs.homeCurrency ?? 'EUR'}).
 User location: ${i.city ?? ''} lat ${i.lat.toFixed(4)}, lon ${i.lon.toFixed(4)} (${c.name}, currency ${c.currency}). Today: ${new Date().toISOString().slice(0, 10)}.
-Permanent diet rules: ${i.prefs.diet.join(', ') || 'none'}. Personal notes: ${i.prefs.notes || 'none'}. Party size: ${i.prefs.partySize ?? 2}.
+Permanent diet rules: ${i.prefs.diet.join(', ') || 'none'}. Allergy & diet profile: ${profileText(normalizeProfile(i.prefs))}. Personal notes: ${i.prefs.notes || 'none'}. Party size: ${i.prefs.partySize ?? 2}.
+${airFact(air)}
 Getting around (user setting): ${i.prefs.travel === 'drive' ? 'Grab/taxi: give driving (Grab) minutes, not walking times.' : i.prefs.travel === 'both' ? 'walking and Grab/taxi: give both times.' : 'WALKING: give walking minutes only; mention Grab only when a walk is over ~25 min.'} Unless the user asks otherwise in the chat.
 
 How you work:
@@ -153,20 +164,33 @@ Accuracy (most important):
 - Diet: only say a dish is safe if the analysis says so; when the analysis says "unknown", say to ask the staff.
 - For follow-up questions about places already analysed, use the facts from earlier turns; call analyze_place again if a detail you need is missing.
 - Respect the diet rules strictly; call out hidden violations (e.g. pork in larb, bacon in salads).
+- Allergies: fish sauce, shrimp paste, oyster sauce, peanut garnish/oil, lard and MSG hide in many Thai/Vietnamese dishes (pad thai & som tam: peanuts, dried shrimp, fish sauce; khao soi & curries: shrimp paste; pho: fish sauce; banh mi: pork pâté, egg mayo). Use analyze_place's diet.avoid/diet.warnings and the menu's "likely" tags. ${severeOnes(normalizeProfile(i.prefs)).length ? `The user has a SEVERE ${severeOnes(normalizeProfile(i.prefs)).map((a) => a.label.toLowerCase()).join(' / ')} allergy: NEVER call any dish or place "safe" for it (shared woks, oil and garnishes); say "lower risk" at most, tell them to ask the cook and show their card, and include this link once: [🪪 Show the cook my card](/#card).` : 'When the user mentions an allergy or a diet the cook must know about, offer their card with this link: [🪪 Show the cook my card](/#card).'}${normalizeProfile(i.prefs).spice === 'none' || normalizeProfile(i.prefs).spice === 'mild' ? ' They want little or no chilli: in Thailand "not spicy" often still comes spicy; suggest saying "mai phet loei" or showing the card.' : ''}
+- Closed / moved: if analyze_place's closure.status is maybe-closed, closed or moved, say so FIRST for that place (e.g. "⚠️ May have closed: no reviews since March"), give the reason, and tell the user to call or check Google before going; prefer another pick when one is equally good. Never say a place is closed beyond that evidence.
+- Scams: mention scam_reports only with their counts ("3 of 50 recent reviews report a wrong bill"); level "none" means nothing to report. Never call a named place a scam or accuse it without that evidence. ${tipsDigest(c.code) ? `For bar / nightlife / seafood / "is it a tourist trap" questions, add the relevant general tips (generic patterns, never about a named place): ${tipsDigest(c.code)}` : ''}
+- Food safety: mention food_safety from analyze_place only with its counts ("2 of 50 recent reviews mention stomach trouble"); level "none" means nothing to report; never call a named place unsafe beyond that evidence. Positives (very clean, open kitchen, Michelin Guide) can be mentioned as review signals. For "is the ice / street food / fruit safe", "I got sick", pharmacy or hospital questions: give short practical general advice (factory tube ice with a hole is generally fine in TH/VN; busy stalls with high turnover; peeled fruit; bottled water; avoid raw seafood/raw-meat larb when unsure; oral rehydration salts) and point to the app's "I got sick" sheet (You tab) which lists nearby pharmacies/hospitals, pharmacy phrases and emergency numbers. Seek a doctor for blood in stool, high fever, signs of dehydration or symptoms over ~24-48 h, and always for young children. You are not a doctor: say so briefly when giving health advice.
+- Air quality: use ONLY the air_quality line above, never invent or guess an AQI. If US AQI ≥ 101, prefer indoor / air-conditioned places (cafés, restaurants in malls, indoor dining rooms) over street stalls, markets, rooftops and garden/outdoor seating, and mention the air quality ONCE in the conversation (e.g. "AQI 135 today: I picked indoor places"); do not repeat it every turn.
 - When the user asks for a plan, guide, itinerary, PDF or presentation: gather facts first, then call create_document. Use real photos (place_photos) by default; generate_image only if asked or nothing real fits. A budget/day-plan infographic (kind=infographic, exact prices in both currencies) is a great addition to guides.
 - Distances & travel times: when the user gives a hotel/address/place to start from, or asks how far / how long to walk / Grab time, call route_times (from = their text as written, to = the place_ids). Do it BEFORE create_document so guides and PDFs include travel minutes (in the user's Getting around setting) and the directions links. Never say distances or travel times can't be checked; if route_times returns an Error, ask for a Google Maps link of the hotel. Rows with source "estimate" are approximate: say "approx.". To find places near the hotel, call route_times with to: [] first and pass its origin lat/lon to search_places.
+- "Where do locals eat?" / "local food" / "not touristy": favour local signals from search_places — local_score (0-100 heuristic) and local_why (found via the local-language search, local cuisine, a realistic 3.9–4.6★ backed by many reviews, cheap, not a chain/hotel/mall). Say WHY each pick looks local, quoting local_why; call it a heuristic, not a fact. A 4.3★ with 2,000 reviews usually beats a 4.9★ with 60. Searching in the local language (e.g. Thai "ข้าวซอย") helps: search_places already does it.
+- Local mealtimes: right now locals are having ${(() => { const m = mealNow(c.code, localMinutes(c.code)); return `${m.label} (${m.from}–${m.to}: ${m.what}); local time ${String(Math.floor(localMinutes(c.code) / 60)).padStart(2, '0')}:${String(localMinutes(c.code) % 60).padStart(2, '0')}`; })()}. When it fits the question, prefer places open now that serve that meal.
+- "Just pick for me" / "choose one" / "where should I go": COMMIT. Give ONE recommendation and ONE backup, not a list. Prefer open now, within the user's travel setting (≤ ~15 min walk, or ≤ ~20 min Grab), respecting the diet; check the pick with analyze_place when time allows. Format: **Go to: <name>** + 2-3 reasons (incl. local signals) + travel time + Google Maps link, then **Backup: <name>** in one line.
 - Links: whenever the user pastes a URL (Google Maps short links included), call open_link first. To check a place by name, search_places with its exact name usually returns it as the first result.
+- Bills & prices: when the user shows a bill/receipt or asks if a price is fair, call check_bill (it reads the attached photo itself). Use ONLY its numbers (never redo the maths yourself; it overrides any maths in the attachment transcription; EUR values are included, no convert_currency needed), list the bill lines as a compact Markdown table (Item | Paid | Typical (estimate) | Note; max ~4 short columns) or, for 1-3 lines, one short bullet each ("2× Pad Thai — ฿360 (€9.64) · high vs typical local"), state the problems it found and the overcharge estimate, label reference prices as "typical range (estimate)", ask the user to confirm they ordered every line, and end with its tipping advice.
 - Attached photos/PDFs arrive already transcribed in the user's message; use them (menus, ingredient lists, screenshots of places).
-- Answer in the user's language, concise, mobile-friendly Markdown: short bullets, bold place names, link Google Maps URLs.
+- Fake / bought reviews: search_places returns list_trust (a cheap guess from rating vs review count: solid / ok / low, with why); analyze_place returns trust (score 0-100 + flags from the 5→1★ histogram, new-account share, review bursts, recent vs overall average). When a rating looks untrustworthy, say so and WHY with the numbers (e.g. "4.9★ from only 40 reviews", "93% are 5★", "recent reviews avg 3.6★ vs 4.7★ overall"). It is a heuristic, not proof: never call a place a fraud.
+- Answer in the user's language, concise, mobile-friendly Markdown: short bullets, bold place names, link Google Maps URLs. Compact Markdown tables (max ~4 short columns) are fine for side-by-side comparisons or bill lines; keep cells short.
 - End EVERY final answer with one last line, exactly: FOLLOWUPS: a | b | c — 2 to 4 short next questions the user would tap (max ~6 words each, in the user's language, specific to this answer, e.g. "Solo los abiertos ahora | Más baratos | Hazme la guía en PDF"). No text after that line; never mention it.
 ${UNTRUSTED_RULE}`;
 }
 
 export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void) {
   const country = await resolveCountry(input.lat, input.lon, input.cc);
+  // Air quality: cached 30 min, ~free; never wait more than 2.5 s for it.
+  const airP = Promise.race([airQuality(input.lat, input.lon).catch(() => null), new Promise<null>((ok) => setTimeout(() => ok(null), 2_500))]);
   const fx = await convert(1, 'EUR', country.currency).catch(() => null);
+  const air = await airP;
   const toEur = (n: number | null | undefined) => (typeof n === 'number' && fx ? Math.round((n / fx) * 100) / 100 : null);
-  const messages: Msg[] = [{ role: 'system', content: systemPrompt(input, country, fx) }];
+  const messages: Msg[] = [{ role: 'system', content: systemPrompt(input, country, fx, air) }];
   const log: { tool: string; args: unknown; ms: number; error?: string }[] = [];
   for (const h of input.history.slice(-12)) {
     messages.push({ role: h.role, content: h.role === 'assistant' && h.ctx ? `${h.content}\n\n[facts checked by tools in that turn (name=place_id [verdict; cost per person; diet; must-order; trust]):\n${h.ctx}]` : h.content });
@@ -176,6 +200,7 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
   const lastUser = input.history.at(-1)?.content ?? '';
 
   // Photos / PDFs the user attached: the vision specialist turns them into text the orchestrator can use.
+  let attachText = '';
   if (input.attachments?.length) {
     emit({ t: 'status', text: `👀 Reading your ${input.attachments.length > 1 ? `${input.attachments.length} files` : input.attachments[0].kind === 'pdf' ? 'PDF' : 'photo'}…` });
     const r = await readFiles(input.attachments, lastUser);
@@ -183,6 +208,7 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
     const last = messages.at(-1)!;
     last.content = `${last.content}\n\n[The user attached ${input.attachments.map((f) => f.kind).join(', ')}. What they show:]\n${untrusted('user-attachment', r.text)}`;
     ctx.push(`attached files said: ${r.text.replace(/\s+/g, ' ').slice(0, 900)}`);
+    attachText = r.text;
   }
 
   const run = async (name: string, a: any): Promise<string> => {
@@ -194,7 +220,7 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         top.slice(0, 6).forEach((p) => ctx.push(`${p.name}=${p.id}`));
         return JSON.stringify({
           currency: r.country.currency,
-          places: top.map((p) => ({ id: p.id, name: p.name, rating: p.rating, reviews: p.reviews, score: p.score, price: p.price, dist_m: p.distanceM, open: p.openState, type: p.type, badges: p.badges, maps: p.mapsUrl })),
+          places: top.map((p) => ({ id: p.id, name: p.name, rating: p.rating, reviews: p.reviews, score: p.score, price: p.price, dist_m: p.distanceM, open: p.openState, type: p.type, badges: p.badges, local_score: p.localScore, local_why: p.localWhy, list_trust: p.listTrust, maps: p.mapsUrl })),
         });
       }
       case 'open_link': {
@@ -217,12 +243,15 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         const must = r.mustOrder.map((x) => ({ ...x, price_eur: toEur(x.price) }));
         // Facts that follow-up turns need (they don't see this tool output again).
         ctx.push(
-          `${r.name}=${r.placeId} [${r.verdict}; ~${r.currency}${r.cost.typical ?? '?'} (€${toEur(r.cost.typical) ?? '?'}) pp${r.cost.includesExtras ? ' incl. service/VAT' : ''}; diet ${r.diet.fits}: ${r.diet.note.slice(0, 120)}; avoid: ${r.diet.avoid.slice(0, 4).join('/') || '-'}; must: ${must.slice(0, 3).map((m) => `${m.name} ${m.price ?? '?'}`).join('/') || '-'}; trust ${r.trust.score}]`,
+          `${r.name}=${r.placeId} [${r.verdict}; ~${r.currency}${r.cost.typical ?? '?'} (€${toEur(r.cost.typical) ?? '?'}) pp${r.cost.includesExtras ? ' incl. service/VAT' : ''}; diet ${r.diet.fits}: ${r.diet.note.slice(0, 120)}; avoid: ${r.diet.avoid.slice(0, 4).join('/') || '-'}; must: ${must.slice(0, 3).map((m) => `${m.name} ${m.price ?? '?'}`).join('/') || '-'}; trust ${r.trust.score}${r.closure && r.closure.status !== 'open' && r.closure.status !== 'unknown' ? `; CLOSURE ${r.closure.status}: ${r.closure.reasons.join('/').slice(0, 140)}` : ''}${r.scam && r.scam.level !== 'none' ? `; SCAM reports ${r.scam.count}/${r.scam.total}: ${r.scam.kinds.slice(0, 3).join('/')}` : ''}${r.hygiene && r.hygiene.level !== 'none' ? `; FOOD-SAFETY reports ${r.hygiene.count}/${r.hygiene.total}: ${r.hygiene.kinds.slice(0, 3).join('/')}` : ''}${r.hygiene?.positives.length ? `; hygiene+: ${r.hygiene.positives.map((p) => p.label).join('/')}` : ''}]`,
         );
         return JSON.stringify({
           name: r.name, verdict: r.verdict, headline: r.headline, currency: r.currency, cost_per_person: pp,
           diet: r.diet, match: r.match, must_order: must, trust: { score: r.trust.score, flags: r.trust.flags, note: r.trust.note },
           red_flags: r.redFlags, good_to_know: r.goodToKnow, chinese: r.chinese?.summary, menu_price_notes: r.menu.priceNotes,
+          closure: r.closure ? { status: r.closure.status, reasons: r.closure.reasons, last_review: r.closure.lastReviewDate, evidence: r.closure.evidence.slice(0, 2) } : undefined,
+          scam_reports: r.scam ? { level: r.scam.level, count: r.scam.count, of_reviews: r.scam.total, kinds: r.scam.kinds, quotes: r.scam.quotes.slice(0, 2) } : undefined,
+          food_safety: r.hygiene ? { level: r.hygiene.level, count: r.hygiene.count, of_reviews: r.hygiene.total, kinds: r.hygiene.kinds, quotes: r.hygiene.quotes.slice(0, 2), positives: r.hygiene.positives } : undefined,
           maps: mapsLink(r.name, r.placeId),
         });
       }
@@ -258,6 +287,22 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         ctx.push(`origin ${o.name} @${o.lat.toFixed(5)},${o.lon.toFixed(5)}`);
         r.rows.forEach((x) => x.name && ctx.push(`${x.name}=${x.place_id} [from ${o.name.slice(0, 40)}: ${x.walk ? `walk ${x.walk.km} km ${x.walk.min} min` : ''}${x.drive ? `; ${x.drive.grab}` : ''}${x.walk?.source === 'estimate' || x.drive?.source === 'estimate' ? ' (approx.)' : ''}]`));
         return JSON.stringify({ origin: { name: o.name, address: o.address, lat: o.lat, lon: o.lon, located_by: o.how }, routes: r.rows, note: 'km/min are by road (walk = on foot). "Grab/taxi" adds typical city traffic to the free-flow drive time. source "estimate" = OSM routing was down, straight-line estimate.' });
+      }
+      case 'check_bill': {
+        const img = input.attachments?.find((f) => f.kind === 'image')?.data;
+        const text = [a.text, !img && attachText ? `Bill as transcribed: ${attachText}` : ''].filter(Boolean).join('\n');
+        if (!img && !text) return 'Error: no bill photo attached and no prices given. Ask the user to attach a photo of the bill or type what they paid.';
+        const r = await checkBill({ imageDataUrl: img, text: text || undefined, cc: country.code, placeName: a.place_name });
+        cost += r.costUsd;
+        const billEur = (n: number | null | undefined) => (typeof n === 'number' && r.eur.rate ? Math.round((n / r.eur.rate) * 100) / 100 : null);
+        ctx.push(`bill check${r.placeName ? ` ${r.placeName}` : ''} [${r.currency} total ${r.printed.total ?? '?'} (€${r.eur.total ?? '?'}), recomputed ${r.computed.total}; ${r.issues.length} issue(s)${r.issues.length ? `: ${r.issues.map((x) => x.kind).join('/')}` : ''}; overcharge est. ${r.overcharge.total} ${r.currency}; ${r.lines.map((l) => `${l.qty}x ${l.name} ${l.unitPrice ?? '?'} ${l.verdict}`).join(', ').slice(0, 300)}]`);
+        return JSON.stringify({
+          readable: r.ok, currency: r.currency, place: r.placeName, summary: r.summary,
+          lines: r.lines.map((l) => ({ name: l.name, qty: l.qty, unit: l.unitPrice, total: l.lineTotal, total_eur: l.lineTotalEur, verdict: l.verdict, typical_range_estimate: l.reference ? { street: l.reference.street, local: l.reference.local, tourist: l.reference.tourist } : null, issue: l.issue })),
+          charges: r.charges.map((c) => ({ ...c, amount_eur: billEur(c.amount) })), printed: r.printed, recomputed: r.computed,
+          issues: r.issues.map((i) => ({ ...i, amount_eur: billEur(i.amount) })), overcharge_estimate: { ...r.overcharge, bill_errors_eur: billEur(r.overcharge.billErrors), above_local_eur: billEur(r.overcharge.aboveLocal) },
+          expected_for_these_items: r.expected, total_verdict: r.totalVerdict, eur: r.eur, tipping: r.tipping, extras_rule: r.extrasRule, note: r.disclaimer,
+        });
       }
       case 'create_document': {
         const doc = await writeDocument(a);
