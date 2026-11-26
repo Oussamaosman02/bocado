@@ -194,3 +194,17 @@ export async function routeTimes(p: { from: string; to: string[]; modes?: Mode[]
   });
   return { origin, rows };
 }
+
+/** Walk + drive (Grab) legs from a point to raw coordinates (no place_ids): OSRM, else a labelled estimate. */
+export async function legsFromPoint(origin: Pt, dests: Pt[]): Promise<{ walk: Leg; drive: Leg & { grabMin: number } }[]> {
+  if (!dests.length) return [];
+  const get = async (mode: Mode): Promise<Leg[]> => {
+    try {
+      return (await osrmTable(mode, origin, dests)).map((x) => ({ ...x, source: 'osrm' as const }));
+    } catch {
+      return dests.map((d) => ({ ...estimate(mode, haversineKm(origin, d)), source: 'estimate' as const }));
+    }
+  };
+  const [w, c] = await Promise.all([get('walk'), get('drive')]);
+  return dests.map((_, i) => ({ walk: w[i], drive: { ...c[i], grabMin: grabMin(c[i].min) } }));
+}

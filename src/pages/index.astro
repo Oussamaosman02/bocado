@@ -44,6 +44,7 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
         <Fragment set:html={icon('pin', 'accent')} />
         <span class="loc-text"><small>Near</small><b id="locLabel">Set location</b></span>
       </button>
+      <button class="pill aqi" id="aqiBtn" type="button" aria-label="Air quality" hidden></button>
       <button class="pill" id="fxBtn" aria-label="Currency converter"><span id="fxLabel">฿ ⇄ €</span></button>
       <button class="round" id="prefsBtn" aria-label="Preferences"><Fragment set:html={icon('gear')} /></button>
     </header>
@@ -62,6 +63,8 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
 
         <div id="gate" class="callout" hidden></div>
         <div id="status" class="status" hidden></div>
+        <div id="localHint" class="local-hint" hidden></div>
+        <div id="indoorHint" class="local-hint indoor-hint" hidden></div>
 
         <div class="quick" id="quick">
           <p class="eyebrow">Try</p>
@@ -261,6 +264,14 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
       </form>
     </dialog>
 
+    <!-- JUST PICK FOR ME -->
+    <dialog id="pickDlg" class="sheet-dlg" aria-labelledby="pickTitle">
+      <form method="dialog" class="sheet pick-sheet">
+        <div class="sheet-head"><h2 id="pickTitle">My pick for you</h2><button value="cancel" class="x" aria-label="Close">✕</button></div>
+        <div id="pickBody"></div>
+      </form>
+    </dialog>
+
     <dialog id="viewer" class="viewer" aria-label="Photo viewer">
       <div class="viewer-top"><span id="vCount"></span><button type="button" class="round" id="vClose" aria-label="Close">✕</button></div>
       <div class="viewer-track" id="vTrack"></div>
@@ -274,6 +285,16 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
           <h3>Never / always</h3>
           <div class="checks" id="dietChecks"></div>
         </section>
+        <section class="allergy-sec">
+          <h3>Allergies</h3>
+          <small class="al-help">Severe = even a trace or a shared wok can hurt you.</small>
+          <div class="al-grid" id="allergyRows"></div>
+        </section>
+        <fieldset class="travel-seg">
+          <legend>Spice</legend>
+          <div class="seg3 seg4" id="spiceSeg"></div>
+        </fieldset>
+        <button type="button" class="ghost wide cook-open" id="cookOpen">🪪 Show the cook card (Thai / Vietnamese)</button>
         <label>Anything else the AI should know
           <textarea id="pNotes" rows="2" placeholder="e.g. love specialty coffee, not too spicy, prefer places locals go"></textarea>
         </label>
@@ -291,8 +312,46 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
           <small>Times in lists, AI answers and PDF guides use this.</small>
         </fieldset>
         <label class="switch"><input type="checkbox" id="pChinese" checked /> <span>Include Chinese travellers (Xiaohongshu) in AI checks</span></label>
+        <button type="button" class="ghost wide tips-open" id="tipsOpen">🛡️ Before you go: common scams & price phrases</button>
+        <button type="button" class="ghost wide tips-open" id="sickOpen">🤒 I got sick: what to do, pharmacy phrases, numbers</button>
         <label>Access code <input id="pKey" type="password" autocomplete="current-password" placeholder="from the owner" /></label>
         <div class="sheet-foot"><button value="save" class="primary wide" id="prefsSave">Save</button></div>
+      </form>
+    </dialog>
+
+    <!-- SHOW THE COOK: allergy/diet card in Thai/Vietnamese, built offline from prefs (src/lib/phrases.ts) -->
+    <dialog id="cookDlg" class="cook-dlg" aria-label="Card for the cook">
+      <div class="cook-wrap">
+        <div class="cook-top">
+          <div class="cook-langs" id="cookLangs" role="tablist"></div>
+          <button type="button" class="cook-speak" id="cookSpeak" hidden aria-label="Read aloud">🔊</button>
+          <button type="button" class="cook-x" id="cookClose" aria-label="Close">✕</button>
+        </div>
+        <div id="cookBody" class="cook-body"></div>
+      </div>
+    </dialog>
+
+    <!-- BEFORE YOU GO: scams & asking the price (country tips from src/lib/scams.ts) -->
+    <dialog id="tipsDlg" class="sheet-dlg">
+      <form method="dialog" class="sheet">
+        <div class="sheet-head"><h2>Before you go</h2><button value="cancel" class="x" aria-label="Close">✕</button></div>
+        <div id="tipsBody" class="tips-body"></div>
+      </form>
+    </dialog>
+
+    <!-- I GOT SICK: static guide from src/lib/health.ts (works offline) + nearby pharmacies (OSM) -->
+    <dialog id="sickDlg" class="sheet-dlg" aria-labelledby="sickTitle">
+      <form method="dialog" class="sheet">
+        <div class="sheet-head"><h2 id="sickTitle">I got sick</h2><button value="cancel" class="x" aria-label="Close">✕</button></div>
+        <div id="sickBody" class="tips-body sick-body"></div>
+      </form>
+    </dialog>
+
+    <!-- AIR QUALITY (Open-Meteo) + Indoor / AC toggle -->
+    <dialog id="airDlg" class="sheet-dlg" aria-labelledby="airTitle">
+      <form method="dialog" class="sheet">
+        <div class="sheet-head"><h2 id="airTitle">Air quality</h2><button value="cancel" class="x" aria-label="Close">✕</button></div>
+        <div id="airBody" class="tips-body"></div>
       </form>
     </dialog>
 
