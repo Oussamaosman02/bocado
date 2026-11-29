@@ -11,7 +11,7 @@ import { healthFor, SICK_NOW, SEE_DOCTOR, AQI_TIPS, indoorGuess } from '../lib/h
 
 type Travel = 'walk' | 'drive' | 'both';
 type Prefs = { diet: string[]; notes: string; homeCurrency: string; partySize: number; chinese: boolean; travel?: Travel; allergies?: Allergies; spice?: Spice };
-type Loc = { lat: number; lon: number; label: string; cc?: string };
+type Loc = { lat: number; lon: number; label: string; cc?: string; gps?: boolean };
 type Place = {
   id: string; name: string; rating: number | null; reviews: number; score: number; type: string; types?: string[]; address: string;
   lat: number; lon: number; distanceM: number | null; price: string | null; priceMin: number | null; priceMax: number | null;
@@ -331,7 +331,7 @@ function gps(): Promise<boolean> {
     if (!navigator.geolocation) return resolve(false);
     navigator.geolocation.getCurrentPosition(
       async (p) => {
-        const l: Loc = { lat: p.coords.latitude, lon: p.coords.longitude, label: 'Near me', cc: loc?.cc };
+        const l: Loc = { lat: p.coords.latitude, lon: p.coords.longitude, label: 'Near me', cc: loc?.cc, gps: true };
         setLoc(l);
         resolve(true);
         try {
@@ -349,6 +349,23 @@ function gps(): Promise<boolean> {
     );
   });
 }
+// On every open / return to the app: if location is already granted, refresh it silently.
+// Never prompts, and leaves a place the user picked by hand (hotel, city) alone.
+let lastAutoGps = 0;
+async function autoGps() {
+  if (!key || (loc && !loc.gps) || Date.now() - lastAutoGps < 120_000) return;
+  try {
+    const st = await navigator.permissions?.query({ name: 'geolocation' as PermissionName });
+    if (st?.state !== 'granted') return;
+  } catch {
+    return;
+  }
+  lastAutoGps = Date.now();
+  gps();
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) autoGps();
+});
 let locTimer: number | undefined;
 function searchLocationDebounced() {
   clearTimeout(locTimer);
@@ -3118,6 +3135,7 @@ renderSavedCount();
 renderFxChip();
 renderAll();
 if (!loc && key) gps();
+else autoGps();
 loadRates();
 takePromptParam();
 import { initPwa } from './pwa'; initPwa(); // service worker, update + install banners, ?view= deep links
