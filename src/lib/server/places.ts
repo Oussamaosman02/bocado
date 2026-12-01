@@ -564,6 +564,7 @@ export type Trust = {
   ratings?: number; // total ratings in Google's 5→1★ histogram
   recentAvg?: number | null; // average stars of the newest reviews we read
   recentN?: number; // how many newest reviews recentAvg is based on
+  reddit?: { mentions: number; positive: number; negative: number; delta: number }; // Reddit threads about this place (AI check only)
 };
 
 export function trustSignals(d: PlaceDetails, recent: Review[]): Trust {
@@ -944,6 +945,46 @@ export async function xiaohongshu(keyword: string): Promise<XhsNote[]> {
     walk(o);
     return notes.slice(0, 20);
   });
+}
+
+/* ------------------------------------------------------------ Reddit */
+
+export type RedditPost = { id: string; sub: string; title: string; text: string; score: number; comments: number; url: string; date: string };
+
+/** Reddit posts (titles + body, not comments) for a query, newest-relevant first. ~$0.0004, ~1 s. */
+export async function redditPosts(query: string): Promise<RedditPost[]> {
+  return cached('reddit', hash(query), 7 * DAY, async () => {
+    const o = await monidRun<any>('anyapi', '/reddit.search', { body: { query, sort: 'relevance', timeframe: 'all', route: 'bison' } }, { maxCost: 0.002, timeoutMs: 15_000, attempts: 1 });
+    const seen = new Set<string>();
+    return (o.posts ?? [])
+      .filter((p: any) => p && !p.nsfw && !seen.has(p.id) && seen.add(p.id))
+      .slice(0, 25)
+      .map((p: any) => ({
+        id: String(p.id),
+        sub: String(p.subreddit ?? ''),
+        title: String(p.title ?? ''),
+        text: String(p.selftext ?? '').slice(0, 600),
+        score: Number(p.score) || 0,
+        comments: Number(p.numComments) || 0,
+        url: `https://www.reddit.com${p.permalink ?? ''}`,
+        date: p.createdUtc ? new Date(Number(p.createdUtc) * (Number(p.createdUtc) < 1e12 ? 1000 : 1)).toISOString().slice(0, 10) : '',
+      }));
+  });
+}
+
+/**
+ * Trust adjustment from Reddit threads the digest judged to be about this place (server math, small on purpose:
+ * Reddit is a second opinion, the Google signals stay the core). Needs 2+ threads to move the score.
+ */
+export function withReddit(t: Trust, r: { mentions: number; positive: number; negative: number } | null): Trust {
+  if (!r || !r.mentions) return t;
+  let delta = 0;
+  const flags = [...t.flags];
+  if (r.mentions >= 2 && r.negative > r.positive) {
+    delta = r.negative >= 3 ? -15 : -10;
+    flags.push(`Reddit: ${r.negative} of ${r.mentions} threads about it are negative`);
+  } else if (r.mentions >= 2 && r.positive > r.negative) delta = r.positive >= 4 ? 10 : 5;
+  return { ...t, flags, score: Math.max(0, Math.min(100, t.score + delta)), reddit: { mentions: r.mentions, positive: r.positive, negative: r.negative, delta } };
 }
 
 /* ------------------------------------------------------- profile (in-app) */

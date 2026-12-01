@@ -314,6 +314,7 @@ dialog.full { width: 100%; max-width: 720px; height: 100dvh; max-height: 100dvh;
 .meter { height: 8px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
 .meter i { display: block; height: 100%; background: var(--good); }
 .zh { border-left: 3px solid var(--red-cn); padding-left: 10px; }
+.rd { border-left: 3px solid var(--warn); padding-left: 10px; }
 details summary { cursor: pointer; font-weight: 650; }
 .menu-search { width: 100%; margin: 8px 0; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); font-size: 16px; }
 .menu-list { list-style: none; padding: 0; margin: 0; max-height: 360px; overflow: auto; }
@@ -649,6 +650,7 @@ dialog::backdrop { background: rgb(10 10 9 / 0.38); backdrop-filter: blur(3px); 
 .meter { background: var(--surface-2); height: 6px; }
 .meter i { background: var(--ink); }
 .zh { border-left: 2px solid var(--bad); }
+.rd { border-left: 2px solid var(--warn); }
 .price { color: var(--brand); }
 
 /* chat */

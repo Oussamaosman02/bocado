@@ -3,7 +3,7 @@ import { modelFor } from './models';
 import { cached, hash, DAY } from './store';
 import { countryAt, countryByName, type Country } from '../countries';
 import { conflictsFor, hiddenFor, normalizeProfile, profileText, severeOnes, type Allergies, type Spice } from '../dishes';
-import { placeDetails, placeReviews, trustSignals, xiaohongshu, closureSignals, scamSignals, scamReviews, hygieneSignals, type PlaceDetails, type Review, type Trust, type Closure, type Scam, type Hygiene } from './places';
+import { placeDetails, placeReviews, trustSignals, xiaohongshu, closureSignals, scamSignals, scamReviews, hygieneSignals, redditPosts, withReddit, type PlaceDetails, type Review, type Trust, type Closure, type Scam, type Hygiene } from './places';
 
 export type Prefs = {
   diet: string[]; // e.g. ["no-pork", "no-alcohol", "vegetarian"]
@@ -130,6 +130,68 @@ ${untrusted('xiaohongshu', relevant.map((n) => `♥${n.likes} ${n.title} — ${n
   };
 }
 
+/* ------------------------------------------------ specialist: Reddit digest */
+
+export type RedditThread = { title: string; sub: string; url: string; score: number; date: string; stance: 'positive' | 'negative' | 'mixed' };
+export type RedditDigest = { summary: string; mentions: number; positive: number; negative: number; dishes: string[]; warnings: string[]; threads: RedditThread[] };
+
+/** "Pad Thai Fai Ta Lu (ผัดไทยไฟทะลุ)" → "Pad Thai Fai Ta Lu": the Latin name is what travellers type on Reddit. */
+function searchName(name: string) {
+  const short = name.split(/\s[-–|·]\s|\(|（/)[0].trim();
+  return /[a-z]/i.test(short) ? short : name;
+}
+
+/** City from a Google address: the part just before the country, without postcodes ("Bangkok 10110, Thailand" → "Bangkok"). */
+function cityOf(address: string, country: Country) {
+  const parts = address.split(',').map((x) => x.replace(/\d+/g, '').trim()).filter(Boolean);
+  const i = parts.findIndex((x) => countryByName(x)?.code === country.code || /việt nam|viet nam/i.test(x));
+  const city = i > 0 ? parts[i - 1] : parts.at(-1) ?? '';
+  const clean = city.replace(/^(Chang Wat|Tỉnh|Thành phố|Krung Thep Maha Nakhon)\s*/i, '').trim();
+  if (!/[a-z]/i.test(clean)) return country.name;
+  // Redditors write "Hanoi", "Saigon", "Da Nang": no diacritics.
+  const plain = clean.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd');
+  return ({ 'ha noi': 'Hanoi', 'ho chi minh': 'Saigon', 'ho chi minh city': 'Saigon', 'da nang': 'Da Nang', 'hoi an': 'Hoi An' } as Record<string, string>)[plain.toLowerCase()] ?? plain;
+}
+
+async function redditDigest(name: string, address: string, country: Country): Promise<(RedditDigest & { cost: number }) | null> {
+  const n = searchName(name);
+  const city = cityOf(address, country);
+  // Exact name + city first; a distinctive name alone catches threads that only say the neighbourhood.
+  const [a, b] = await Promise.all([redditPosts(`"${n}" ${city}`).catch(() => []), n.split(/\s+/).length >= 2 ? redditPosts(`"${n}"`).catch(() => []) : Promise.resolve([])]);
+  const posts = [...new Map([...a, ...b].map((p) => [p.id, p])).values()].slice(0, 30);
+  if (!posts.length) return null;
+  const { data, cost } = await chatJson<any>({
+    ...modelFor('blogDigester'),
+    task: 'reddit-digest',
+    maxTokens: 1500,
+    messages: [
+      { role: 'system', content: UNTRUSTED_RULE },
+      {
+        role: 'user',
+        content: `These Reddit posts came up when searching for the restaurant "${name}" (${address}). Many are about other places, other cities or a different business with a similar name — only use posts clearly about THIS restaurant. Watch for self-promotion (the owner or a "friend" posting) and do not count it as positive.
+For each relevant post give its index and stance towards this restaurant. Then summarise in English, 1-2 sentences, what Redditors say (value, authenticity, tourist trap, queues, hygiene).
+JSON {"relevant": [{"i": number, "stance": "positive"|"negative"|"mixed"}], "summary": string, "dishes": string[] (dishes they recommend here, English), "warnings": string[]}. If none are about this place, relevant=[] and summary="".
+${untrusted('reddit', posts.map((p, i) => `[${i}] r/${p.sub} · ${p.date} · ${p.score}↑ ${p.comments} comments · ${p.title}\n${p.text}`).join('\n\n'))}`,
+      },
+    ],
+  });
+  const rel: { i: number; stance: RedditThread['stance'] }[] = (Array.isArray(data.relevant) ? data.relevant : [])
+    .filter((r: any) => Number.isInteger(r?.i) && posts[r.i] && ['positive', 'negative', 'mixed'].includes(r.stance));
+  const uniq = [...new Map(rel.map((r) => [r.i, r])).values()];
+  if (!uniq.length) return null;
+  const threads = uniq.map((r) => ({ title: posts[r.i].title, sub: posts[r.i].sub, url: posts[r.i].url, score: posts[r.i].score, date: posts[r.i].date, stance: r.stance }));
+  return {
+    summary: String(data.summary ?? ''),
+    mentions: threads.length,
+    positive: threads.filter((t) => t.stance === 'positive').length,
+    negative: threads.filter((t) => t.stance === 'negative').length,
+    dishes: (Array.isArray(data.dishes) ? data.dishes : []).map(String).slice(0, 6),
+    warnings: (Array.isArray(data.warnings) ? data.warnings : []).map(String).slice(0, 4),
+    threads: threads.sort((x, y) => y.score - x.score).slice(0, 5),
+    cost,
+  };
+}
+
 /* ------------------------------------------------------ specialist: analyst */
 
 export type Priced = { name: string; price: number | null };
@@ -148,6 +210,7 @@ export type Analysis = {
   redFlags: string[];
   goodToKnow: string[];
   chinese: ChineseDigest | null;
+  reddit?: RedditDigest | null; // Reddit threads about this place (missing in older cached analyses)
   closure?: Closure; // "did it close?" (server-computed; missing in older cached analyses)
   scam?: Scam; // scam / tourist-trap reports in reviews (server-computed)
   hygiene?: Hygiene; // food-poisoning / hygiene reports in reviews (server-computed)
@@ -172,7 +235,9 @@ async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promis
   const country = guessCountry(d);
 
   const scamP = scamReviews(placeId);
-  const [recent, dietReviews, menu, zh, scammy] = await Promise.all([
+  // Reddit is a bonus too: wait at most 9 s; a slow digest still lands in the cache for next time.
+  const redditP = Promise.race([cached('reddit-digest', placeId, 14 * DAY, () => redditDigest(d.name, d.address, country)).catch(() => null), new Promise<null>((ok) => setTimeout(() => ok(null), 9_000))]);
+  const [recent, dietReviews, menu, zh, scammy, rd] = await Promise.all([
     recentP,
     dietP,
     // 'menu2': allergen tags + listed/likely split (older 'menu' entries had neither)
@@ -185,9 +250,10 @@ async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promis
       ? Promise.race([cached('zh', placeId, 14 * DAY, () => chineseDigest(d.name, country)).catch(() => null), new Promise<null>((ok) => setTimeout(() => ok(null), 9_000))])
       : Promise.resolve(null),
     scamP,
+    redditP,
   ]);
 
-  const trust = trustSignals(d, recent);
+  const trust = withReddit(trustSignals(d, recent), rd);
   // Server-computed, deterministic: the model only gets them as facts, it never decides them.
   const closure = closureSignals(d, recent);
   const scam = scamSignals([...recent, ...dietReviews, ...scammy]);
@@ -235,13 +301,14 @@ All prices in ${menu.currency}. Never invent dishes or prices: only use the menu
         content: `Restaurant: ${d.name} — ${d.address}
 Google: ${d.rating}★ from ${d.reviews} reviews. Google price band: ${d.price ?? 'n/a'}.
 What visitors reported spending per person: ${JSON.stringify(d.priceDistribution)}; recent reviewers: ${spendFromReviews.slice(0, 15).join(', ') || 'n/a'}
-Server-computed trust score ${trust.score}/100, flags: ${trust.flags.join('; ') || 'none'}
+Server-computed trust score ${trust.score}/100 (includes the Reddit adjustment), flags: ${trust.flags.join('; ') || 'none'}
 Server-computed closure check: ${closure.status}${closure.reasons.length ? ` (${closure.reasons.join('; ')})` : ''}. Server-computed scam reports: ${scam.count} of ${scam.total} recent reviews (level ${scam.level}${scam.kinds.length ? `: ${scam.kinds.join(', ')}` : ''}). Server-computed food-safety reports: ${hygiene.count} of ${hygiene.total} recent reviews mention sickness/poor hygiene (level ${hygiene.level}${hygiene.kinds.length ? `: ${hygiene.kinds.join(', ')}` : ''})${hygiene.positives.length ? `; positive: ${hygiene.positives.map((p) => p.label).join(', ')}` : ''}. Do not repeat these three in red_flags (the app adds them); never call the place a scam or unsafe beyond this evidence.
 Menu (${menu.source}; price notes: ${menu.priceNotes || 'none'}):
 ${untrusted('menu', menuLines.join('\n') || 'no menu found')}
 Recent reviews:
 ${untrusted('google-reviews', reviewLines.join('\n'))}
 ${zh ? `Chinese travellers (Xiaohongshu): ${zh.summary}` : ''}
+${rd ? `Reddit (${rd.mentions} threads: ${rd.positive} positive, ${rd.negative} negative): ${rd.summary}${rd.warnings.length ? ` Warnings: ${rd.warnings.join('; ')}` : ''}` : ''}
 
 Traveller: ${profileText(prof)}; notes = ${JSON.stringify(prefs.notes ?? '')}; party size ${prefs.partySize ?? 2}.
 Server-computed conflicts with their profile (menu tags + usual local recipes; "likely" = not stated on the menu): ${conflictLines.length ? `\n${conflictLines.join('\n')}` : 'none found'}
@@ -291,9 +358,10 @@ Return JSON:
     scam,
     hygiene,
     chinese: zh ? { summary: zh.summary, mentions: zh.mentions, dishes: zh.dishes, warnings: zh.warnings, topNotes: zh.topNotes } : null,
+    reddit: rd ? { summary: rd.summary, mentions: rd.mentions, positive: rd.positive, negative: rd.negative, dishes: rd.dishes, warnings: rd.warnings, threads: rd.threads } : null,
     photos: { visitors: recent.flatMap((r) => r.photos).slice(0, 12), place: d.photos.slice(0, 8) },
     menu: { currency: menu.currency, items: menuItems, priceNotes: menu.priceNotes, source: menu.source },
-    costUsd: +(cost + (menu.cost ?? 0) + (zh?.cost ?? 0)).toFixed(4),
+    costUsd: +(cost + (menu.cost ?? 0) + (zh?.cost ?? 0) + (rd?.cost ?? 0)).toFixed(4),
     generatedAt: new Date().toISOString(),
   };
 }
