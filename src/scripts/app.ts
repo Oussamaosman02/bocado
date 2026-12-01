@@ -21,7 +21,7 @@ type Place = {
   listTrust?: { level: 'solid' | 'ok' | 'low' | 'unknown'; why: string };
 };
 /** Server trustSignals(): 0-100 score + flags from the histogram and newest reviews. */
-type FullTrust = { score: number; flags: string[]; fiveStarShare?: number | null; oneStarShare?: number | null; newAccountShare?: number | null; recentBurst?: boolean; ratings?: number; recentAvg?: number | null; recentN?: number };
+type FullTrust = { score: number; flags: string[]; fiveStarShare?: number | null; oneStarShare?: number | null; newAccountShare?: number | null; recentBurst?: boolean; ratings?: number; recentAvg?: number | null; recentN?: number; reddit?: { mentions: number; positive: number; negative: number; delta: number } };
 type Priced = { name: string; price: number | null };
 type Closure = { status: 'open' | 'maybe-closed' | 'closed' | 'moved' | 'unknown'; reasons: string[]; lastReviewDate?: string; evidence: { quote: string; date: string }[] };
 type Scam = { level: 'none' | 'some' | 'many'; count: number; total: number; kinds: string[]; quotes: { text: string; date: string; rating: number }[] };
@@ -37,6 +37,7 @@ type Analysis = {
   redFlags: string[]; goodToKnow: string[];
   closure?: Closure; scam?: Scam; hygiene?: Hygiene;
   chinese: { summary: string; mentions: number; dishes: string[]; warnings: string[] } | null;
+  reddit?: { summary: string; mentions: number; positive: number; negative: number; dishes: string[]; warnings: string[]; threads: { title: string; sub: string; url: string; score: number; date: string; stance: string }[] } | null;
   photos: { visitors: string[]; place: string[] };
   menu: { currency: string; items: { name: string; price: number | null; tags: string[]; likely?: string[] }[]; priceNotes: string; source: string };
   costUsd: number;
@@ -1363,7 +1364,7 @@ function rememberTrust(id: string, t: FullTrust) {
 let trustView: { id: string; trust: FullTrust | null; hist: { stars: number; amount: number }[] | null; rating: number | null } = { id: '', trust: null, hist: null, rating: null };
 
 const TRUST_HOW = `A heuristic from public Google data — a warning sign, not proof. It starts at 75 and moves with what fake ratings usually look like:
-<ul><li>fewer than 30 ratings: −15</li><li>over 90% are 5★: −20</li><li>lots of 5★ and 1★ together (polarised): −15</li><li>a natural mix (50–85% 5★): +10</li><li>over half of recent 5★ from accounts with ≤2 reviews: −20 (under a quarter: +10)</li><li>a burst of text-less reviews within 2 days: −15</li><li>newest reviews 0.6★+ below the overall average: −10</li></ul>High ≥70 · Mixed 45–69 · Low &lt;45.`;
+<ul><li>fewer than 30 ratings: −15</li><li>over 90% are 5★: −20</li><li>lots of 5★ and 1★ together (polarised): −15</li><li>a natural mix (50–85% 5★): +10</li><li>over half of recent 5★ from accounts with ≤2 reviews: −20 (under a quarter: +10)</li><li>a burst of text-less reviews within 2 days: −15</li><li>newest reviews 0.6★+ below the overall average: −10</li><li>after the AI check, 2+ Reddit threads about the place: mostly positive +5 (4+: +10), mostly negative −10 (3+: −15)</li></ul>High ≥70 · Mixed 45–69 · Low &lt;45.`;
 
 function renderTrust(p: Place) {
   const box = document.getElementById('pTrust');
@@ -1388,6 +1389,8 @@ function renderTrust(p: Place) {
     for (const f of t.flags) lines.push(`<li class="bad">${esc(f)}</li>`);
     if (t.newAccountShare != null && !t.flags.some((f) => f.includes('accounts with'))) lines.push(`<li>${Math.round(t.newAccountShare * 100)}% of recent 5★ come from accounts with ≤2 reviews</li>`);
     if (t.fiveStarShare != null && !t.flags.some((f) => f.includes('% are 5★'))) lines.push(`<li>${Math.round(t.fiveStarShare * 100)}% of ${(t.ratings ?? total).toLocaleString('en')} ratings are 5★</li>`);
+    if (t.reddit && t.reddit.delta > 0) lines.push(`<li class="good">Reddit: ${t.reddit.positive} of ${t.reddit.mentions} threads recommend it (+${t.reddit.delta})</li>`);
+    else if (t.reddit && t.reddit.delta === 0) lines.push(`<li>Reddit: ${t.reddit.mentions} thread${t.reddit.mentions === 1 ? '' : 's'} mention it, mixed or too few to count</li>`);
     if (!t.flags.length) lines.unshift('<li class="good">No warning signs found</li>');
   } else if (g && g.level !== 'unknown') lines.push(`<li>${esc(g.why)} <span class="mu">(from rating and review count only)</span></li>`);
   const recent = t?.recentAvg != null && rating ? `<div class="trust-recent">Newest ${t.recentN} reviews average <b>${t.recentAvg.toFixed(1)}★</b> vs <b>${rating.toFixed(1)}★</b> overall</div>` : '';
@@ -1952,6 +1955,8 @@ function renderAnalysis(box: HTMLElement, a: Analysis) {
     <div><h4>Trust ${a.trust.score}/100</h4><div class="meter"><i style="width:${a.trust.score}%;background:${a.trust.score >= 70 ? 'var(--good)' : a.trust.score >= 45 ? 'var(--warn)' : 'var(--bad)'}"></i></div>
       <div class="small">${esc(a.trust.note)}</div>${a.trust.flags.length ? `<ul class="ul small">${a.trust.flags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>` : ''}</div>
     ${a.chinese ? `<div class="zh"><h4>中文 Chinese travellers · ${a.chinese.mentions} notes</h4>${esc(a.chinese.summary)}${a.chinese.dishes.length ? `<div class="small">They recommend: ${a.chinese.dishes.map(esc).join(', ')}</div>` : ''}${a.chinese.warnings.length ? `<div class="small diet-no">${a.chinese.warnings.map(esc).join(' · ')}</div>` : ''}</div>` : ''}
+    ${a.reddit ? `<div class="rd"><h4>Reddit · ${a.reddit.mentions} thread${a.reddit.mentions === 1 ? '' : 's'}${a.reddit.positive || a.reddit.negative ? ` · <span class="diet-yes">${a.reddit.positive}👍</span> <span class="diet-no">${a.reddit.negative}👎</span>` : ''}</h4>${esc(a.reddit.summary)}${a.reddit.dishes.length ? `<div class="small">They recommend: ${a.reddit.dishes.map(esc).join(', ')}</div>` : ''}${a.reddit.warnings.length ? `<div class="small diet-no">${a.reddit.warnings.map(esc).join(' · ')}</div>` : ''}
+      <ul class="ul small">${a.reddit.threads.map((t) => `<li><a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">${esc(t.title)}</a> <span class="mu">r/${esc(t.sub)}${t.date ? ` · ${esc(t.date.slice(0, 7))}` : ''} · ${t.stance === 'positive' ? '👍' : t.stance === 'negative' ? '👎' : '±'}</span></li>`).join('')}</ul></div>` : ''}
     ${a.redFlags.length ? `<div><h4>Red flags</h4><ul class="ul">${a.redFlags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
     ${a.goodToKnow.length ? `<div><h4>Good to know</h4><ul class="ul">${a.goodToKnow.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
     ${photos.length ? `<div><h4>Visitors' photos</h4><div class="strip">${photos.map((u) => `<img src="${esc(u)}" loading="lazy" alt="">`).join('')}</div></div>` : ''}
