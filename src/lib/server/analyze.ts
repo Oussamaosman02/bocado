@@ -3,6 +3,7 @@ import { modelFor } from './models';
 import { cached, hash, DAY } from './store';
 import { countryAt, countryByName, type Country } from '../countries';
 import { conflictsFor, hiddenFor, normalizeProfile, profileText, severeOnes, type Allergies, type Spice } from '../dishes';
+import { safeFetch, htmlToText, hasPrices, renderPage } from './web';
 import { placeDetails, placeReviews, trustSignals, xiaohongshu, closureSignals, scamSignals, scamReviews, hygieneSignals, redditPosts, withReddit, type PlaceDetails, type Review, type Trust, type Closure, type Scam, type Hygiene } from './places';
 
 export type Prefs = {
@@ -20,7 +21,7 @@ export type Prefs = {
 
 /** tags = listed / certain from the menu; likely = usual recipe (menu reader + src/lib/dishes.ts), not stated on the menu. */
 export type MenuItem = { name: string; price: number | null; section?: string; tags: string[]; likely?: string[] };
-export type Menu = { currency: string; items: MenuItem[]; priceNotes: string; source: 'photos' | 'text' | 'none' };
+export type Menu = { currency: string; items: MenuItem[]; priceNotes: string; source: 'photos' | 'web' | 'web+photos' | 'text' | 'none'; link?: string | null };
 
 const MENU_TAGS =
   'pork (incl. bacon, ham, lard, sausage unless stated chicken/beef, char siu, larb moo, moo, mu, thịt heo/lợn, 猪), beef, chicken, seafood, fish, alcohol, vegetarian, vegan, spicy, chocolate, specialty-coffee, dessert, breakfast; allergens: peanut, tree-nut, shellfish, shrimp-paste, fish-sauce, oyster-sauce, egg, dairy, gluten, soy, sesame, lard, msg';
@@ -33,20 +34,80 @@ function menuPrompt(country: Country, what: string) {
 Extract every dish/drink you can read with its price in ${country.currency} (convert "50k" to 50000; null if no price).
 Tag each item using ONLY these tags when they apply: ${MENU_TAGS}. Read descriptions carefully: hidden pork (e.g. "larb balls: spicy Thai pork balls", bacon in Caesar salad) MUST be tagged pork.
 "tags" = what the menu text/photo shows or the dish name makes certain (e.g. "peanut" for "peanut sauce", "shellfish" for "shrimp"). "likely" = allergens/meats the standard local recipe almost always has but the menu doesn't say (e.g. pad thai: peanut, fish-sauce, egg, shellfish for dried shrimp; som tam: peanut, fish-sauce, shellfish; Thai curries: shrimp-paste, fish-sauce; stir-fried greens: oyster-sauce). Never put a tag in both. Coconut milk is NOT dairy. Use only the tag words listed.
+Buffet / all-you-can-eat / set menus: ALWAYS add each ticket or tier price as its own item (section "Buffet", name like "Buffet 299K – adult" or "Vé trẻ em / child ticket"), even when it is printed in a header, banner or footer rather than in the list. Dishes included in a buffet get price null.
 price_notes: any service charge / VAT / "++" / minimum spend printed on the menu, or "" if none visible.
 Return JSON {"items": [{"name": string, "price": number|null, "section": string, "tags": string[], "likely": string[]}], "price_notes": string}.`;
 }
 
-/** One call per menu photo, in parallel (4 photos in one call took ~50 s; one photo takes ~10-15 s). */
-async function readMenu(d: PlaceDetails, country: Country): Promise<Menu & { cost: number }> {
-  const imgs = d.menuImages.slice(0, 5);
-  const textItems = d.menuItems.slice(0, 150).map((i) => `${i.section ? `[${i.section}] ` : ''}${i.title}${i.price ? ` — ${i.price}` : ''}${i.description ? `: ${i.description}` : ''}`);
-  if (!imgs.length && !textItems.length) return { currency: country.currency, items: [], priceNotes: '', source: 'none', cost: 0 };
+/** Restaurant's own menu page (Google's "Menu link", else the website): page text, a PDF, an image, plus PDF/image menus linked from the page. */
+async function webMenuJobs(link: string, country: Country): Promise<Part[][]> {
+  const host = (() => { try { return new URL(link).hostname; } catch { return link; } })();
+  const what = `This is the restaurant's own online menu (${host}). It may list several branches; use the prices it shows.`;
+  const asJob = (r: Awaited<ReturnType<typeof safeFetch>>): Part[] | null => {
+    if (r.status >= 400) return null;
+    const data = `data:${r.type};base64,${r.buf.toString('base64')}`;
+    if (r.type === 'application/pdf') return [{ type: 'file', file: { filename: r.url.split('/').pop() || 'menu.pdf', file_data: data } }, { type: 'text', text: menuPrompt(country, what) }];
+    if (r.type.startsWith('image/')) return [{ type: 'image_url', image_url: { url: data } }, { type: 'text', text: menuPrompt(country, what) }];
+    return null;
+  };
+  const textJobs = (text: string, src: string) => {
+    // ~7k chars per call: a whole menu page in one call overflows the reader's output and falls back to a slow model.
+    const out: Part[][] = [];
+    for (let i = 0; i < Math.min(text.length, 35_000); i += 7_000) out.push([{ type: 'text', text: `${menuPrompt(country, what)}\n${untrusted(`web ${src}`, text.slice(i, i + 7_000))}` }]);
+    return out;
+  };
+  const imgJob = (url: string): Part[] => [{ type: 'image_url', image_url: { url } }, { type: 'text', text: menuPrompt(country, what) }];
 
-  const jobs: Part[][] = imgs.map((url) => [
-    { type: 'image_url', image_url: { url } },
-    { type: 'text', text: menuPrompt(country, 'This photo is a menu page posted on Google Maps.') },
-  ]);
+  const page = await safeFetch(link, 12_000).catch(() => null);
+  const direct = page && asJob(page);
+  if (direct) return [direct];
+  const jobs: Part[][] = [];
+  if (page && page.status < 400) {
+    const html = page.buf.toString('utf8');
+    const { text } = htmlToText(html);
+    if (hasPrices(text)) jobs.push(...textJobs(text, page.url));
+    // Menus often live in a linked PDF or as images on the page: follow up to 3 whose URL says "menu"/"thuc-don"/"carta".
+    const MENUISH = /menu|thuc[-_]?don|carta|card|price|bang[-_]?gia|เมนู/i;
+    const refs = [...html.matchAll(/(?:href|src|data-src)=["']([^"'#]+\.(?:pdf|jpe?g|png|webp))(?:\?[^"']*)?["']/gi)].map((m) => m[1]);
+    const picks = [...new Set(refs.filter((u) => MENUISH.test(u)).map((u) => { try { return new URL(u, page.url).toString(); } catch { return ''; } }).filter(Boolean))].slice(0, 3);
+    const extra = await Promise.allSettled(picks.map((u) => safeFetch(u, 12_000)));
+    for (const r of extra) if (r.status === 'fulfilled' && r.value.buf.length > 20_000) { const j = asJob(r.value); if (j) jobs.push(j); }
+  }
+  if (jobs.length) return jobs;
+  // Blocked, or no prices in the plain HTML (JavaScript-built menu, menu as images): open it in a real browser.
+  const r = await renderPage(link, { shots: 4 }).catch((e) => {
+    console.warn('renderPage failed', link, (e as Error)?.message);
+    return null;
+  });
+  if (!r) return [];
+  if (hasPrices(r.text)) jobs.push(...textJobs(r.text, r.url));
+  // Large images on a menu page are usually the menu itself.
+  jobs.push(...r.images.slice(0, 4).map(imgJob));
+  if (!jobs.length) jobs.push(...r.shots.map((b) => imgJob(`data:image/jpeg;base64,${b.toString('base64')}`)));
+  return jobs;
+}
+
+/** One call per menu photo, in parallel (4 photos in one call took ~50 s; one photo takes ~10-15 s), plus the restaurant's own menu link. */
+async function readMenu(d: PlaceDetails, country: Country): Promise<Menu & { cost: number }> {
+  // Google often has 10-20 menu pages; the sets/platters page is rarely in the first 5.
+  const imgs = d.menuImages.slice(0, 12);
+  const link = d.menuLink ?? d.website ?? null;
+  const textItems = d.menuItems.slice(0, 150).map((i) => `${i.section ? `[${i.section}] ` : ''}${i.title}${i.price ? ` — ${i.price}` : ''}${i.description ? `: ${i.description}` : ''}`);
+  const webJobs = link
+    ? await webMenuJobs(link, country).catch((e) => {
+        console.warn('web menu failed', link, e?.message ?? e);
+        return [] as Part[][];
+      })
+    : [];
+  if (!imgs.length && !textItems.length && !webJobs.length) return { currency: country.currency, items: [], priceNotes: '', source: 'none', link, cost: 0 };
+
+  const jobs: Part[][] = [
+    ...webJobs,
+    ...imgs.map((url): Part[] => [
+      { type: 'image_url', image_url: { url } },
+      { type: 'text', text: menuPrompt(country, 'This photo is a menu page posted on Google Maps.') },
+    ]),
+  ];
   // Google's text menu (usually no prices) is only worth a call when photos are missing or few.
   if (textItems.length && imgs.length < 2) {
     jobs.push([{ type: 'text', text: `${menuPrompt(country, 'This is the menu text Google Maps shows.')}\n${untrusted('google-menu-text', textItems.join('\n'))}` }]);
@@ -88,9 +149,10 @@ async function readMenu(d: PlaceDetails, country: Country): Promise<Menu & { cos
   if (!byName.size && results.every((r) => r.status === 'rejected')) throw (results[0] as PromiseRejectedResult).reason;
   return {
     currency: country.currency,
-    items: [...byName.values()].slice(0, 250),
+    items: [...byName.values()].slice(0, 400),
     priceNotes: [...notes].join(' '),
-    source: imgs.length ? 'photos' : 'text',
+    source: webJobs.length && imgs.length ? 'web+photos' : webJobs.length ? 'web' : imgs.length ? 'photos' : 'text',
+    link,
     cost,
   };
 }
@@ -223,7 +285,7 @@ export type Analysis = {
 export async function analyzePlace(placeId: string, prefs: Prefs, query = ''): Promise<Analysis> {
   const prof = normalizeProfile(prefs);
   const key = hash([placeId, prof.diet.slice().sort(), Object.entries(prof.allergies).sort(), prof.spice, prefs.notes ?? '', !!prefs.chinese, query.trim().toLowerCase()]);
-  return cached('analysis', key, 5 * DAY, () => runAnalysis(placeId, prefs, query));
+  return cached('analysis2', key, 5 * DAY, () => runAnalysis(placeId, prefs, query));
 }
 
 async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promise<Analysis> {
@@ -240,10 +302,10 @@ async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promis
   const [recent, dietReviews, menu, zh, scammy, rd] = await Promise.all([
     recentP,
     dietP,
-    // 'menu2': allergen tags + listed/likely split (older 'menu' entries had neither)
-    cached('menu2', placeId, 14 * DAY, () => readMenu(d, country)).catch((e) => {
+    // 'menu3': + restaurant's own menu link and up to 12 Google photos ('menu2' read only 5 photos)
+    cached('menu3', placeId, 14 * DAY, () => readMenu(d, country)).catch((e) => {
       console.warn('menu reader failed', e);
-      return { currency: country.currency, items: [], priceNotes: '', source: 'none' as const, cost: 0 };
+      return { currency: country.currency, items: [], priceNotes: '', source: 'none' as const, link: d.menuLink ?? d.website ?? null, cost: 0 };
     }),
     // Chinese travellers are a bonus: wait at most 9 s. A slow digest keeps running and lands in the cache for next time.
     prefs.chinese
@@ -360,7 +422,7 @@ Return JSON:
     chinese: zh ? { summary: zh.summary, mentions: zh.mentions, dishes: zh.dishes, warnings: zh.warnings, topNotes: zh.topNotes } : null,
     reddit: rd ? { summary: rd.summary, mentions: rd.mentions, positive: rd.positive, negative: rd.negative, dishes: rd.dishes, warnings: rd.warnings, threads: rd.threads } : null,
     photos: { visitors: recent.flatMap((r) => r.photos).slice(0, 12), place: d.photos.slice(0, 8) },
-    menu: { currency: menu.currency, items: menuItems, priceNotes: menu.priceNotes, source: menu.source },
+    menu: { currency: menu.currency, items: menuItems, priceNotes: menu.priceNotes, source: menu.source, link: menu.link ?? d.menuLink ?? d.website ?? null },
     costUsd: +(cost + (menu.cost ?? 0) + (zh?.cost ?? 0) + (rd?.cost ?? 0)).toFixed(4),
     generatedAt: new Date().toISOString(),
   };

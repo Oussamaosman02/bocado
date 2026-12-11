@@ -27,8 +27,45 @@ async function assertPublic(u: URL) {
   if (!ips.length || ips.some(privateIp)) throw new Error('that address is not on the public internet');
 }
 
+type Fetched = { url: string; status: number; type: string; buf: Buffer };
+
+/** Browserbase Fetch API: same GET from their network. Used when a site blocks or times out our server (403/429/503, Cloudflare, slow hosts). No JS rendering. */
+async function browserbaseFetch(url: string, timeoutMs: number): Promise<Fetched | null> {
+  const key = process.env.BROWSERBASE_API_KEY;
+  if (!key) return null;
+  const res = await fetch('https://api.browserbase.com/v1/fetch', {
+    method: 'POST',
+    headers: { 'X-BB-API-Key': key, 'content-type': 'application/json' },
+    body: JSON.stringify({ url, allowRedirects: true }),
+    signal: AbortSignal.timeout(Math.max(timeoutMs, 25_000)),
+  });
+  if (!res.ok) return null;
+  const o: any = await res.json();
+  if (typeof o?.content !== 'string') return null;
+  const buf = Buffer.from(o.content, o.encoding === 'base64' ? 'base64' : 'utf8');
+  if (buf.length > MAX_BYTES) throw new Error('file too large (max 8 MB)');
+  return { url, status: Number(o.statusCode) || 200, type: String(o.contentType ?? '').split(';')[0].trim().toLowerCase(), buf };
+}
+
+/** GET a public URL (direct first, Browserbase when the site blocks or times out our server). */
+export async function safeFetch(url: string, timeoutMs = 15_000): Promise<Fetched> {
+  let direct: Fetched | null = null;
+  let err: unknown = null;
+  try {
+    direct = await directFetch(url, timeoutMs);
+    if (![403, 429, 503].includes(direct.status)) return direct;
+  } catch (e) {
+    if (/not on the public internet|only http|unusual port|too large/.test(String((e as Error)?.message))) throw e;
+    err = e;
+  }
+  const bb = await browserbaseFetch(url, timeoutMs).catch(() => null);
+  if (bb && bb.status < 400) return bb;
+  if (direct) return direct;
+  throw err;
+}
+
 /** GET a public URL, following up to 5 redirects and checking every hop (no internal network access). */
-export async function safeFetch(url: string, timeoutMs = 15_000) {
+async function directFetch(url: string, timeoutMs: number): Promise<Fetched> {
   let u = new URL(url);
   for (let hop = 0; hop < 6; hop++) {
     await assertPublic(u);
@@ -108,16 +145,86 @@ export function htmlToText(html: string) {
 }
 
 /** Open any link: web page → text; PDF or image → read by the vision model. */
+/** Prices like "45.000đ", "299.000", "120k", "฿80", "$12" (at least 3): a page without them is not a usable menu yet. "10:00 đến" is not a price. */
+export const hasPrices = (t: string) =>
+  (t.match(/\d[\d.,]{1,}\s*(k|đ|₫|vnd|฿|baht|thb|rm|\$|€|usd)(?![\p{L}\d])|(₫|฿|\$|€|\brm\s?)\s*\d|\b\d{2,4}[.,]000\b(?![.,]\d)/giu)?.length ?? 0) >= 3;
+
+export type Rendered = { url: string; title: string; text: string; images: string[]; shots: Buffer[] };
+
+/**
+ * Open a page in a real cloud browser (Browserbase session + Playwright over CDP): runs JavaScript, scrolls to load
+ * lazy content, returns the visible text, large images on the page and up to `shots` viewport screenshots.
+ * For JS-built menus (Wix, menu apps, GrabFood/ShopeeFood) and sites that block plain requests. ~5-15 s, ~$0.0005.
+ */
+export async function renderPage(url: string, opts: { shots?: number; timeoutMs?: number } = {}): Promise<Rendered | null> {
+  const key = process.env.BROWSERBASE_API_KEY;
+  if (!key) return null;
+  await assertPublic(new URL(url));
+  const timeoutMs = opts.timeoutMs ?? 35_000;
+  const res = await fetch('https://api.browserbase.com/v1/sessions', {
+    method: 'POST',
+    headers: { 'x-bb-api-key': key, 'content-type': 'application/json' },
+    body: JSON.stringify({ region: 'ap-southeast-1', timeout: Math.ceil(timeoutMs / 1000) + 30, browserSettings: { recordSession: false, logSession: false, blockAds: true, viewport: { width: 1280, height: 1600 } } }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`browser session refused (${res.status})`);
+  const session: any = await res.json();
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.connectOverCDP(session.connectUrl, { timeout: 15_000 });
+  try {
+    const page = browser.contexts()[0]?.pages()[0] ?? (await browser.newPage());
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+    await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+    const shots: Buffer[] = [];
+    const want = opts.shots ?? 0;
+    // Scroll in steps so lazy images/sections load; grab screenshots on the way.
+    for (let i = 0; i < Math.max(4, want); i++) {
+      if (i < want) shots.push(await page.screenshot({ type: 'jpeg', quality: 70 }));
+      const more = await page.evaluate(() => { const y = window.scrollY; window.scrollBy(0, window.innerHeight * 0.9); return window.scrollY > y; });
+      if (!more) break;
+      await page.waitForTimeout(700);
+    }
+    const data = await page.evaluate(() => ({
+      title: document.title,
+      text: document.body?.innerText ?? '',
+      images: [...document.images].filter((im) => im.naturalWidth >= 500 && im.naturalHeight >= 500).map((im) => im.currentSrc || im.src),
+    }));
+    return { url: page.url(), title: data.title, text: data.text.replace(/\n{3,}/g, '\n\n').trim(), images: [...new Set(data.images)].filter((u) => /^https?:/.test(u)).slice(0, 20), shots };
+  } finally {
+    await browser.close().catch(() => {});
+    // Release now so billing stops (closing the CDP socket alone can leave it running until timeout).
+    fetch(`https://api.browserbase.com/v1/sessions/${session.id}`, { method: 'POST', headers: { 'x-bb-api-key': key, 'content-type': 'application/json' }, body: JSON.stringify({ status: 'REQUEST_RELEASE' }) }).catch(() => {});
+  }
+}
+
+/** Open any link: web page → text (rendered in a real browser when the plain HTML is empty or blocked); PDF or image → read by the vision model. */
 export async function readUrl(url: string, question: string) {
-  const r = await safeFetch(url);
-  if (r.status >= 400) throw new Error(`the site answered ${r.status}`);
-  if (r.type === 'application/pdf' || r.type.startsWith('image/')) {
+  let r: Awaited<ReturnType<typeof safeFetch>> | null = null;
+  try {
+    r = await safeFetch(url);
+  } catch (e) {
+    if (/not on the public internet|only http|unusual port|too large/.test(String((e as Error)?.message))) throw e;
+  }
+  if (r && r.status < 400 && (r.type === 'application/pdf' || r.type.startsWith('image/'))) {
     const kind = r.type === 'application/pdf' ? 'pdf' : 'image';
     const out = await readFiles([{ kind, name: r.url.split('/').pop() || kind, data: `data:${r.type};base64,${r.buf.toString('base64')}` }], question);
     return { url: r.url, title: '', text: out.text, cost: out.cost };
   }
-  const { title, text } = htmlToText(r.buf.toString('utf8'));
-  return { url: r.url, title, text: text.slice(0, 12_000), cost: 0 };
+  const plain = r && r.status < 400 ? htmlToText(r.buf.toString('utf8')) : null;
+  if (plain && plain.text.length >= 400) return { url: r!.url, title: plain.title, text: plain.text.slice(0, 12_000), cost: 0 };
+  // Empty (JavaScript-built) or blocked page: open it in a real browser.
+  const page = await renderPage(url, { shots: 2 }).catch((e) => {
+    console.warn('renderPage failed', url, (e as Error)?.message);
+    return null;
+  });
+  if (!page) {
+    if (plain) return { url: r!.url, title: plain.title, text: plain.text, cost: 0 };
+    throw new Error(r ? `the site answered ${r.status}` : 'the site could not be reached');
+  }
+  if (page.text.length >= 400) return { url: page.url, title: page.title, text: page.text.slice(0, 12_000), cost: 0 };
+  // Still almost no text (menu drawn as images/canvas): read the screenshots.
+  const out = await readFiles(page.shots.map((b, i) => ({ kind: 'image' as const, name: `page-${i + 1}.jpg`, data: `data:image/jpeg;base64,${b.toString('base64')}` })), question);
+  return { url: page.url, title: page.title, text: [page.text, out.text].filter(Boolean).join('\n\n'), cost: out.cost };
 }
 
 /* ------------------------------------------------------- photos and PDFs */

@@ -160,6 +160,7 @@ Accuracy (most important):
 - Every price, dish, ingredient, opening time and rating you state must come from a tool result in this conversation (or the facts listed in earlier turns). If you don't have it, say "not checked" instead of guessing.
 - search_places "price" is only Google's rough band (e.g. "฿200–400"), not a menu price: label it as such. Real prices come from analyze_place.
 - If a tool returns "Error", say that place could not be checked right now. Never fill the gap from general knowledge.
+- Missing a price or dish the user asked about (sets, platters, buffet price, a specific dish)? If analyze_place returned a menu_link, call open_link on it with that question BEFORE saying you couldn't find it; also try place_reviews with the dish name. Only then say it isn't listed.
 - Keep each place's facts with that place: never move a dish, price or warning from one restaurant to another. Name the place next to each price.
 - Diet: only say a dish is safe if the analysis says so; when the analysis says "unknown", say to ask the staff.
 - For follow-up questions about places already analysed, use the facts from earlier turns; call analyze_place again if a detail you need is missing.
@@ -249,6 +250,7 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
           name: r.name, verdict: r.verdict, headline: r.headline, currency: r.currency, cost_per_person: pp,
           diet: r.diet, match: r.match, must_order: must, trust: { score: r.trust.score, flags: r.trust.flags, note: r.trust.note },
           red_flags: r.redFlags, good_to_know: r.goodToKnow, chinese: r.chinese?.summary, reddit: r.reddit ? `${r.reddit.mentions} threads (${r.reddit.positive}+ / ${r.reddit.negative}-): ${r.reddit.summary}` : undefined, menu_price_notes: r.menu.priceNotes,
+          menu_read: { from: r.menu.source, dishes: r.menu.items.length, priced: r.menu.items.filter((x) => x.price != null).length }, menu_link: r.menu.link ?? undefined,
           closure: r.closure ? { status: r.closure.status, reasons: r.closure.reasons, last_review: r.closure.lastReviewDate, evidence: r.closure.evidence.slice(0, 2) } : undefined,
           scam_reports: r.scam ? { level: r.scam.level, count: r.scam.count, of_reviews: r.scam.total, kinds: r.scam.kinds, quotes: r.scam.quotes.slice(0, 2) } : undefined,
           food_safety: r.hygiene ? { level: r.hygiene.level, count: r.hygiene.count, of_reviews: r.hygiene.total, kinds: r.hygiene.kinds, quotes: r.hygiene.quotes.slice(0, 2), positives: r.hygiene.positives } : undefined,
