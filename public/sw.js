@@ -3,9 +3,11 @@
 //  - Hashed /_astro/* build assets: cache-first (immutable).
 //  - Icons, manifest, /vendor: stale-while-revalidate.
 //  - /api/*: network-only, except /api/rates (network-first, cached copy offline for the converter).
+//  - Push: "your answer is ready" from the server (src/lib/server/jobs.ts), shown only when no Bocado window is
+//    on screen; tapping it opens that chat.
 //  - Updates: a new worker waits until the page asks it to take over (SKIP_WAITING, sent by
 //    src/scripts/pwa.ts from the "New version ready" banner); the first install activates at once.
-const SHELL = 'bocado-shell-v18';
+const SHELL = 'bocado-shell-v19';
 const PRECACHE = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 const NAV_TIMEOUT = 7000; // on lie-fi, fall back to the cached shell after this long (if we have one)
 
@@ -60,4 +62,38 @@ self.addEventListener('fetch', (e) => {
     }));
   }
   // Anything else: browser default (network).
+});
+
+/* ------------------------------------------------- "your answer is ready" */
+
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch { /* plain text push */ }
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((cs) => {
+      if (cs.some((c) => c.visibilityState === 'visible')) return; // the app is on screen: it shows the answer itself
+      return self.registration.showNotification(d.title || 'Bocado', {
+        body: d.body || '',
+        tag: `answer-${d.conv || ''}`, // one per chat: a newer answer replaces the older notice
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
+        data: { url: d.url || '/?view=ask', conv: d.conv || '' },
+      });
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const { url, conv } = e.notification.data || {};
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((cs) => {
+      const c = cs.find((x) => new URL(x.url).origin === location.origin);
+      if (c) {
+        c.postMessage({ type: 'open-chat', conv });
+        return c.focus();
+      }
+      return self.clients.openWindow(url || '/?view=ask');
+    }),
+  );
 });

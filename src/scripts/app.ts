@@ -114,7 +114,7 @@ let analyses: Record<string, Analysis> = store.get('analyses', {});
 /** Full trust scores seen on place pages (signals), so list rows can show them instead of the cheap list guess. */
 let trustCache: Record<string, FullTrust> = store.get('trustCache', {});
 /* Conversations live on this phone: [{id, title, turns, archived…}]; the old single chat becomes the first one. */
-type Conv = { id: string; title: string; created: number; updated: number; archived?: boolean; titled?: boolean; turns: Turn[] };
+type Conv = { id: string; title: string; created: number; updated: number; archived?: boolean; titled?: boolean; turns: Turn[]; pending?: string /* server job of an answer still running */ };
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 let convs: Conv[] = store.get<Conv[]>('chats', []);
 {
@@ -2636,17 +2636,50 @@ async function ask(text: string) {
   }
   return answer(conv, text, files);
 }
-async function answer(conv: Conv, text: string, files: Pending[]) {
+/** An error the server reported (or a request it refused): no point reconnecting. */
+class Fatal extends Error {}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Resolves once the tab is on screen and online again (or after `ms`, to retry a flaky network). */
+function comeback(ms: number) {
+  return new Promise<void>((done) => {
+    const check = () => {
+      if (document.hidden || !navigator.onLine) return;
+      cleanup();
+      done();
+    };
+    const t = setInterval(check, ms);
+    const cleanup = () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', check);
+      removeEventListener('online', check);
+    };
+    document.addEventListener('visibilitychange', check);
+    addEventListener('online', check);
+  });
+}
+
+/**
+ * Answers run as jobs on the server (src/lib/server/jobs.ts): if the phone drops the stream (app in background,
+ * network switch, reload), we reconnect and replay from the last event we saw. `resume` = job id of an answer that
+ * was still running when the page was closed (see resumePending).
+ */
+async function answer(conv: Conv, text: string, files: Pending[], resume?: string) {
   const here = loc;
-  if (!here) return;
+  if (!here && !resume) return;
   const turns = conv.turns;
   if (convId === conv.id) chatHistory = turns;
   busyConvs.add(conv.id);
+  const job = resume ?? newId() + newId();
+  if (!resume) turns.push({ role: 'user', content: text, files: files.map(({ kind, name, thumb }) => ({ kind, name, thumb })) });
+  conv.pending = job;
   saveConvs();
-  turns.push({ role: 'user', content: text, files: files.map(({ kind, name, thumb }) => ({ kind, name, thumb })) });
   let stopped = false;
   let failed = false;
-  const work = workCard(() => { stopped = true; ctrl.abort(); });
+  const work = workCard(() => {
+    stopped = true;
+    ctrl.abort();
+    fetch(`/api/chat?job=${job}`, { method: 'DELETE', headers: { 'x-app-key': key } }).catch(() => {}); // no "answer ready" ping
+  });
   const step = work.el;
   let extras = '';
   // Live answer bubble (text streams in) + a watchdog so a stuck connection never spins forever.
@@ -2671,24 +2704,62 @@ async function answer(conv: Conv, text: string, files: Pending[]) {
   runs.set(conv.id, { work: step, live: () => live });
   if (convId === conv.id) renderChat();
   else step.remove();
+  // Watchdog only while on screen: in the background the phone pauses us, the server keeps working.
   const tick = setInterval(() => {
-    if (Date.now() - lastEvent > 100_000) ctrl.abort();
+    if (document.hidden) lastEvent = Date.now();
+    else if (Date.now() - lastEvent > 100_000) ctrl.abort();
   }, 2000);
-  try {
-    const r = await fetch('/api/chat', {
-      signal: ctrl.signal,
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-app-key': key },
-      body: JSON.stringify({ history: turns.map(({ role, content, ctx }) => ({ role, content, ctx })), attachments: files.map(({ kind, name, data }) => ({ kind, name, data })), lat: here.lat, lon: here.lon, city: here.label, cc: here.cc, prefs }),
-    });
-    if (r.status === 413) throw new Error('Those files are too big: try fewer photos or a smaller PDF.');
-    if (!r.ok || !r.body) throw new Error((await r.json().catch(() => ({}))).error ?? `Request failed (${r.status})`);
-    const reader = r.body.getReader();
+  let seen = 0; // events received so far: a reconnect asks for the rest
+  // Per-connection abort: coming back to a stream the phone froze in the background, we drop it and reconnect.
+  let conn = new AbortController();
+  let lastData = Date.now();
+  const signal = () => ((AbortSignal as any).any ? (AbortSignal as any).any([ctrl.signal, conn.signal]) : ctrl.signal) as AbortSignal;
+  const onVisible = () => {
+    if (!document.hidden && Date.now() - lastData > 4000) conn.abort();
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  let answerText = '';
+  let ctx = '';
+  let chips: string[] = [];
+  const onEvent = (e: any) => {
+    seen++;
+    lastData = Date.now();
+    lastEvent = Date.now();
+    if (e.t === 'delta') {
+      liveText += e.text;
+      work.writing();
+      if (!paintQueued) {
+        paintQueued = true;
+        requestAnimationFrame(paintLive);
+      }
+      return false;
+    }
+    if (e.t === 'status') {
+      work.step(e.text);
+      if (live) { live.remove(); live = null; liveText = ''; } // that text was a preamble before more tool calls
+    }
+    else if (e.t === 'places') {
+      extras += placesStrip(e.places);
+      work.places(placesStrip(e.places));
+    }
+    else if (e.t === 'image') extras += `<p><img src="${esc(e.url)}" alt=""></p>`;
+    else if (e.t === 'doc') extras += `<p><a class="doclink" href="${esc(e.url)}" target="_blank">${e.kind === 'slides' ? '🖥️' : '📄'} ${esc(e.title)} · open or save as PDF</a></p>`;
+    else if (e.t === 'text') {
+      const f = splitFollowups(String(e.text ?? '')); // the server strips it already; belt and braces
+      answerText = f.text;
+      if (f.chips.length && !chips.length) chips = f.chips;
+    }
+    else if (e.t === 'done') { ctx = e.ctx; return true; }
+    else if (e.t === 'chips') chips = Array.isArray(e.items) ? e.items.map(String).slice(0, 4) : [];
+    else if (e.t === 'error') throw new Fatal(e.text);
+    return false;
+  };
+  /** Reads one NDJSON response; true once the answer is complete. */
+  const consume = async (r: Response) => {
+    const reader = r.body!.getReader();
     const dec = new TextDecoder();
     let buf = '';
-    let answer = '';
-    let ctx = '';
-    let chips: string[] = [];
+    let end = false;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -2697,52 +2768,68 @@ async function answer(conv: Conv, text: string, files: Pending[]) {
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        if (!line.trim()) continue;
-        const e = JSON.parse(line);
-        lastEvent = Date.now();
-        if (e.t === 'delta') {
-          liveText += e.text;
-          work.writing();
-          if (!paintQueued) {
-            paintQueued = true;
-            requestAnimationFrame(paintLive);
-          }
-          continue;
-        }
-        if (e.t === 'status') {
-          work.step(e.text);
-          if (live) { live.remove(); live = null; liveText = ''; } // that text was a preamble before more tool calls
-        }
-        else if (e.t === 'places') {
-          extras += placesStrip(e.places);
-          work.places(placesStrip(e.places));
-        }
-        else if (e.t === 'image') extras += `<p><img src="${esc(e.url)}" alt=""></p>`;
-        else if (e.t === 'doc') extras += `<p><a class="doclink" href="${esc(e.url)}" target="_blank">${e.kind === 'slides' ? '🖥️' : '📄'} ${esc(e.title)} · open or save as PDF</a></p>`;
-        else if (e.t === 'text') {
-          const f = splitFollowups(String(e.text ?? '')); // the server strips it already; belt and braces
-          answer = f.text;
-          if (f.chips.length && !chips.length) chips = f.chips;
-        }
-        else if (e.t === 'done') ctx = e.ctx;
-        else if (e.t === 'chips') chips = Array.isArray(e.items) ? e.items.map(String).slice(0, 4) : [];
-        else if (e.t === 'error') throw new Error(e.text);
+        if (line.trim() && onEvent(JSON.parse(line))) end = true;
       }
     }
-    turns.push({ role: 'assistant', content: answer || '(no answer)', ctx, extras, chips: chips.length ? chips : undefined });
+    return end;
+  };
+  // Ask once for notifications; a subscription that comes after the POST is attached with PUT.
+  const subP = resume ? Promise.resolve(undefined) : pushSub();
+  const subNow = await Promise.race([subP, sleep(300).then(() => undefined)]);
+  if (!subNow) subP.then((push) => push && fetch(`/api/chat?job=${job}`, { method: 'PUT', headers: { 'content-type': 'application/json', 'x-app-key': key }, body: JSON.stringify({ push, conv: conv.id }) }).catch(() => {}));
+  let accepted = !!resume; // the server has this job (a 404 then means it was lost, not "not sent yet")
+  const started = Date.now();
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        conn = new AbortController();
+        lastData = Date.now();
+        let r: Response;
+        if (!accepted) {
+          r = await fetch('/api/chat', {
+            signal: signal(),
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-app-key': key },
+            body: JSON.stringify({ job, conv: conv.id, push: subNow, history: turns.map(({ role, content, ctx }) => ({ role, content, ctx })), attachments: files.map(({ kind, name, data }) => ({ kind, name, data })), lat: here!.lat, lon: here!.lon, city: here!.label, cc: here!.cc, prefs }),
+          });
+          if (r.status === 413) throw new Fatal('Those files are too big: try fewer photos or a smaller PDF.');
+          if (r.status >= 400 && r.status < 500) throw new Fatal((await r.json().catch(() => ({}))).error ?? `Request failed (${r.status})`);
+        } else {
+          r = await fetch(`/api/chat?job=${job}&from=${seen}`, { signal: signal(), headers: { 'x-app-key': key } });
+          if (r.status === 404) throw new Fatal('The server restarted before this answer reached you. Please ask again.');
+          if (r.status >= 400 && r.status < 500) throw new Fatal((await r.json().catch(() => ({}))).error ?? `Request failed (${r.status})`);
+        }
+        if (!r.ok || !r.body) throw new Error(`server busy (${r.status})`); // 5xx: try again
+        accepted = true;
+        if (await consume(r)) break;
+        throw new Error('stream cut');
+      } catch (err: any) {
+        if (stopped || err instanceof Fatal || ctrl.signal.aborted) throw err; // Stop, server error or watchdog
+        if (!document.hidden && conn.signal.aborted) { attempt = -1; continue; } // stale stream after the background: reconnect now
+        if (Date.now() - started > 20 * 60_000) throw new Error('Lost the connection to the server. Please ask again.');
+        // Dropped (background, network switch, proxy timeout): wait until we are back on screen and online, then resume.
+        work.step(document.hidden ? '⏸️ Paused while the app is in the background: the answer keeps going…' : '🔄 Reconnecting…');
+        await sleep(Math.min(500 * 2 ** attempt, 4000));
+        await comeback(1500);
+        lastEvent = Date.now();
+      }
+    }
+    turns.push({ role: 'assistant', content: answerText || '(no answer)', ctx, extras, chips: chips.length ? chips : undefined });
   } catch (err: any) {
     liveText = hideFollowups(liveText).trimEnd();
     if (stopped) turns.push({ role: 'assistant', content: `${liveText ? `${liveText}\n\n` : ''}(stopped)`, extras });
     else {
       failed = true;
-      const msg = err?.name === 'AbortError' ? 'This is taking too long: the data source seems stuck. Please ask again in a moment.' : err.message;
+      const msg = ctrl.signal.aborted ? 'This is taking too long: the data source seems stuck. Please ask again in a moment.' : err.message;
       turns.push({ role: 'assistant', content: liveText ? `${liveText}\n\n⚠️ ${msg}` : `⚠️ ${msg}`, extras });
     }
   }
   clearInterval(tick);
+  document.removeEventListener('visibilitychange', onVisible);
   work.stop();
   if (turns.length > 40) turns.splice(0, turns.length - 40);
   conv.updated = Date.now();
+  delete conv.pending;
   finished = true;
   busyConvs.delete(conv.id);
   runs.delete(conv.id);
@@ -2755,6 +2842,40 @@ async function answer(conv: Conv, text: string, files: Pending[]) {
   else paintChatTop();
   if (!stopped) answerSignal(failed);
   if (next) answer(conv, next.text, next.files);
+}
+
+/** Answers that were still running when the page was closed or reloaded: pick them up from the server. */
+function resumePending() {
+  for (const c of convs) {
+    if (!c.pending || busyConvs.has(c.id)) continue;
+    if (c.turns.at(-1)?.role !== 'user') { delete c.pending; continue; } // already saved
+    answer(c, '', [], c.pending);
+  }
+}
+
+/* "your answer is ready" notifications (Web Push via public/sw.js); permission is asked once, on the first question */
+async function pushSub(): Promise<PushSubscriptionJSON | undefined> {
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || typeof Notification === 'undefined') return;
+    if (Notification.permission === 'denied') return;
+    if (Notification.permission === 'default') {
+      if (store.get('pushAsked', false)) return;
+      store.set('pushAsked', true);
+      if ((await Notification.requestPermission()) !== 'granted') return;
+    }
+    const reg = await Promise.race([navigator.serviceWorker.ready, sleep(4000).then(() => null)]);
+    if (!reg) return;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      const { key: vapid } = await (await fetch('/api/push-key')).json();
+      if (!vapid) return;
+      const raw = atob(vapid.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (vapid.length % 4)) % 4));
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: Uint8Array.from(raw, (ch) => ch.charCodeAt(0)) });
+    }
+    return sub.toJSON();
+  } catch {
+    return;
+  }
 }
 
 /* =================================================================== wire */
@@ -3143,4 +3264,20 @@ if (!loc && key) gps();
 else autoGps();
 loadRates();
 takePromptParam();
+// Answers still running on the server when the page was closed: resume them; ?chat= / a notification tap opens that chat.
+resumePending();
+{
+  const u = new URL(location.href);
+  const c = u.searchParams.get('chat');
+  if (c) {
+    u.searchParams.delete('chat');
+    history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+    if (convs.some((x) => x.id === c)) openConv(c);
+  }
+}
+navigator.serviceWorker?.addEventListener('message', (e) => {
+  if (e.data?.type !== 'open-chat') return;
+  show('ask');
+  if (e.data.conv && convs.some((x) => x.id === e.data.conv)) openConv(e.data.conv);
+});
 import { initPwa } from './pwa'; initPwa(); // service worker, update + install banners, ?view= deep links
