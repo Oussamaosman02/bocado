@@ -88,7 +88,7 @@ async function resolveOrigin(from: string, near: Pt, cc?: string): Promise<Origi
       const n = await nominatim(q, near).catch((e) => (console.warn('route origin nominatim', e), null));
       if (n) return { ...n, how: 'nominatim' as const };
     }
-    throw new Error(`Could not locate "${from}". Ask the user for a Google Maps link of it (then call open_link) or its coordinates.`);
+    throw new Error(`Could not locate "${from}". Retry with only the street address or only "hotel name, city"; else ask the user for a Google Maps link of it and pass that link as from (never open_link for coordinates).`);
   });
 }
 

@@ -4,6 +4,7 @@ import { runAgent, type ChatTurn } from '../../lib/server/agent';
 import { profileFromBody } from '../../lib/dishes';
 import { attachPush, cancelJob, getJob, startJob, streamJob, validJobId } from '../../lib/server/jobs';
 import { validSub } from '../../lib/server/push';
+import { isRepeat } from '../../lib/server/chatlog';
 
 const NDJSON = (job: string) => ({ 'content-type': 'application/x-ndjson', 'cache-control': 'no-store', 'x-accel-buffering': 'no', 'x-job-id': job });
 
@@ -32,10 +33,14 @@ export const POST: APIRoute = async ({ request }) => {
   const lon = Number(b.lon);
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return json({ error: 'location required' }, 400);
   const p = b.prefs ?? {};
+  const conv = typeof b.conv === 'string' ? b.conv.slice(0, 40) : undefined;
+  const q = history.at(-1)!.content;
+  const repeat = isRepeat(conv, q); // same question again within 10 min: the last answer failed or missed
 
-  const job = startJob(id, { push: validSub(b.push) ? b.push : undefined, conv: typeof b.conv === 'string' ? b.conv.slice(0, 40) : undefined }, (emit) =>
+  const job = startJob(id, { push: validSub(b.push) ? b.push : undefined, conv, q }, (emit) =>
     runAgent(
       {
+        meta: { conv, job: id, repeat },
         history,
         attachments,
         lat,

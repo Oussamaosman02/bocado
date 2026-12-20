@@ -3,6 +3,7 @@ import path from 'node:path';
 import { env } from './env';
 import type { AgentEvent } from './agent';
 import { sendPush, type PushSub } from './push';
+import { logTurn } from './chatlog';
 
 /**
  * Chat answers run as server-side jobs that outlive the phone's connection: every event is kept, so a client that
@@ -19,6 +20,7 @@ type Job = {
   at: number;
   push?: PushSub;
   conv?: string;
+  q?: string; // the question, for the log of a cancelled job
 };
 
 const jobs = new Map<string, Job>();
@@ -27,7 +29,7 @@ export const validJobId = (s: unknown): s is string => typeof s === 'string' && 
 const dir = () => path.join(env.dataDir(), 'jobs');
 const fileFor = (id: string) => path.join(dir(), `${id}.json`);
 
-export function startJob(id: string, meta: { push?: PushSub; conv?: string }, run: (emit: (e: AgentEvent) => void) => Promise<void>): Job {
+export function startJob(id: string, meta: { push?: PushSub; conv?: string; q?: string }, run: (emit: (e: AgentEvent) => void) => Promise<void>): Job {
   const existing = jobs.get(id);
   if (existing) return existing; // a retried POST whose first copy did reach us: just stream that one
   const job: Job = { id, events: [], done: false, cancelled: false, listeners: new Set(), at: Date.now(), ...meta };
@@ -39,7 +41,7 @@ export function startJob(id: string, meta: { push?: PushSub; conv?: string }, ru
   };
   run(emit)
     .catch((e: any) => {
-      console.error('agent failed', e);
+      console.error('agent failed', e); // runAgent already logged the turn with its error
       emit({ t: 'error', text: String(e?.message ?? e).slice(0, 300) });
     })
     .finally(() => finish(job));
@@ -89,7 +91,9 @@ export function attachPush(job: Job, push: PushSub, conv?: string) {
 }
 
 export function cancelJob(job: Job) {
+  if (job.cancelled) return;
   job.cancelled = true; // the agent keeps running to the end (it has no abort), but nobody gets pinged
+  void logTurn({ cancelled: true, conv: job.conv, job: job.id, q: job.q ?? '', done: job.done, events: job.events.length, ms: Date.now() - job.at });
 }
 
 /** NDJSON stream of events[from..], then live events until the job ends. */

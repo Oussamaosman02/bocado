@@ -8,9 +8,8 @@ import { analyzePlace, type Prefs } from './analyze';
 import { monidRun } from './monid';
 import { xiaohongshu } from './places';
 import { convert } from './rates';
-import { appendFile, mkdir } from 'node:fs/promises';
-import path from 'node:path';
-import { env } from './env';
+import { logTurn } from './chatlog';
+import { localClock, openCheck, parseAsks, mergeAsks, asksLine, asksFromLine, ruledOutBy, ruledLine, ruledFromCtx, pickOf, minutesSaid, isSpanish, mentionedPlace, type Asks, type Clock, type OpenCheck, type RuledOut } from './rules';
 import { generateImage } from './images';
 import { saveDoc, safeImage, type DocSection } from './docs';
 import { routeTimes } from './routes';
@@ -59,13 +58,15 @@ function followupsFilter(out: (s: string) => void) {
 }
 
 export type ChatTurn = { role: 'user' | 'assistant'; content: string; ctx?: string };
-export type AgentInput = { history: ChatTurn[]; lat: number; lon: number; prefs: Prefs; city?: string; cc?: string; attachments?: Attachment[] };
+export type AgentInput = { history: ChatTurn[]; lat: number; lon: number; prefs: Prefs; city?: string; cc?: string; attachments?: Attachment[]; meta?: { conv?: string; job?: string; repeat?: boolean } };
 
 const MAX_STEPS = 10;
 const MAX_COST_USD = 0.4;
 /** After this long, stop calling tools and answer with what we have: a slow provider must not hang the chat. */
 const DEADLINE_MS = 75_000;
 const TOOL_TIMEOUT_MS = 45_000;
+/** Per-answer tool budget: one turn once ran ~70 search_places looking for data search_places never returns. */
+const CAPS: Record<string, number> = { search_places: 12, analyze_place: 8, open_link: 6, place_reviews: 6, route_times: 6, convert_currency: 8, place_photos: 6, chinese_travellers: 3, reddit_search: 3, generate_image: 3, create_document: 2, check_bill: 2 };
 const withTimeout = <T>(p: Promise<T>, ms: number, what: string) =>
   Promise.race([p, new Promise<T>((_, ko) => setTimeout(() => ko(new Error(`${what} took too long (data provider slow); answer without it or try another tool`)), ms))]);
 
@@ -75,9 +76,9 @@ const fn = (name: string, description: string, properties: Record<string, unknow
 });
 
 const TOOLS: ToolDef[] = [
-  fn('search_places', 'Search Google Maps (in English + the local language + Chinese) around the user or a given spot. Returns places ranked by a review-count-aware score, with badges: local = found by locals\' search, zh = popular with Chinese travellers, few-reviews, hidden-gem.', {
+  fn('search_places', 'Search Google Maps (in English + the local language + Chinese) around the user or a given spot. Returns places ranked by a review-count-aware score, with badges: local = found by locals\' search, zh = popular with Chinese travellers, few-reviews, hidden-gem. Each place has hours_today and open_check (server-computed from its weekly hours at the user\'s local time: the only trustworthy "is it open"). Places the user ruled out in this chat are removed.', {
     query: { type: 'string', description: 'What to look for, e.g. "breakfast chocolate pancakes", "pho", "specialty coffee"' },
-    open_now: { type: 'boolean' },
+    open_now: { type: 'boolean', description: "Google's open-now filter: a hint only, often wrong. Trust open_check." },
     lat: { type: 'number', description: 'Optional: search around this latitude instead of the user' },
     lon: { type: 'number' },
   }, ['query']),
@@ -118,8 +119,8 @@ const TOOLS: ToolDef[] = [
       items: { type: 'object', properties: { url: { type: 'string' }, caption: { type: 'string' } }, required: ['url'] },
     },
   }, ['kind', 'title', 'brief', 'facts']),
-  fn('route_times', 'Real walking and driving distance + time from a hotel, address or place to up to 15 places (OpenStreetMap routing), with Google Maps directions links and a Grab/taxi time. Free, ~2-5 s. With to: [] it only locates the origin (returns its lat/lon, use them for search_places around the hotel).', {
-    from: { type: 'string', description: 'Hotel/place name with its address as the user wrote it (e.g. "Sakura House: 15 ถนนสามล้าน ซอย6 Chiang Mai 50200"), a place_id, or "lat,lon"' },
+  fn('route_times', 'Real walking and driving distance + time from a hotel, address or place to up to 15 places (OpenStreetMap routing), with Google Maps directions links and a Grab/taxi time. Free, ~2-5 s. It geocodes the origin itself: pass the hotel name / street address as free text, never look up coordinates first. With to: [] it only locates the origin (returns its lat/lon, use them for search_places around the hotel).', {
+    from: { type: 'string', description: 'Hotel/place name and/or street address as the user wrote it (e.g. "Sakura House: 15 ถนนสามล้าน ซอย6 Chiang Mai 50200" or "65/2 Arak Rd, Chiang Mai"), a place_id, a Google Maps link, or "lat,lon". Omit nothing the user wrote.' },
     to: { type: 'array', items: { type: 'string' }, description: 'place_ids from search_places/open_link (max 15)' },
     modes: { type: 'array', items: { type: 'string', enum: ['walk', 'drive'] }, description: "Omit to use the user's Getting around setting" },
   }, ['from', 'to']),
@@ -144,13 +145,26 @@ const STATUS: Record<string, (a: any) => string> = {
   check_bill: () => '🧾 Checking the bill: maths, charges, fair prices…',
 };
 
-function systemPrompt(i: AgentInput, c: Country, fx: number | null, air: Air | null = null) {
+type TurnRules = { clock: Clock; asks: Asks; ruled: RuledOut[]; prevPick: { id: string; name: string } | null };
+
+/** This turn's hard requirements, in words the orchestrator cannot miss. */
+function rulesText(r: TurnRules) {
+  const a = r.asks;
+  return [
+    a.open ? `- The user needs a place OPEN NOW${a.until != null ? ` and still open at ${String(Math.floor((a.until % 1440) / 60)).padStart(2, '0')}:${String(a.until % 60).padStart(2, '0')}` : ''}. Only open_check.status "open" (server-computed from the place's hours for today) confirms it. search_places' open/open_now and a place that "appeared in an open-now search" do NOT. Pick a place with status "open"; if none is confirmed, say so in the FIRST line ("⚠️ I could not confirm the opening hours of …") before naming it, or give no pick. Never call a place open when analyze_place timed out or open_check is "unknown". "closed"/"closes_early" places are never the pick.` : '',
+    a.walkMax != null ? `- Distance limit: at most ${a.walkMax} min walking (the user's words; "cerca"/"near" = ~10 min, "muy cerca" = ~5 min). Call route_times for your candidates BEFORE recommending; dist_m is straight-line and not enough. Only places whose real walk.min ≤ ${a.walkMax} qualify. If none qualifies, say that FIRST ("Nothing within ${a.walkMax} min: the closest is X at N min") and then offer the closest with its real time.` : '',
+    r.ruled.length ? `- Ruled out by the user in this chat (NEVER recommend these again, not even as backup): ${r.ruled.map((x) => `${x.name} (${x.why})`).join('; ')}.${r.ruled.some((x) => /chain/.test(x.why)) ? ' The user does not want chains/franchises: skip places with several branches.' : ''}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+function systemPrompt(i: AgentInput, c: Country, fx: number | null, air: Air | null = null, tr?: TurnRules) {
   return `You are Bocado, a sharp, honest food & travel scout for a traveller from Europe (home currency ${i.prefs.homeCurrency ?? 'EUR'}).
-User location: ${i.city ?? ''} lat ${i.lat.toFixed(4)}, lon ${i.lon.toFixed(4)} (${c.name}, currency ${c.currency}). Today: ${new Date().toISOString().slice(0, 10)}.
+User location: ${i.city ?? ''} lat ${i.lat.toFixed(4)}, lon ${i.lon.toFixed(4)} (${c.name}, currency ${c.currency}). Today: ${new Date().toISOString().slice(0, 10)}.${tr ? ` Local time at the user: ${tr.clock.label} (${tr.clock.tz}).` : ''}
 Permanent diet rules: ${i.prefs.diet.join(', ') || 'none'}. Allergy & diet profile: ${profileText(normalizeProfile(i.prefs))}. Personal notes: ${i.prefs.notes || 'none'}. Party size: ${i.prefs.partySize ?? 2}.
 ${airFact(air)}
 Getting around (user setting): ${i.prefs.travel === 'drive' ? 'Grab/taxi: give driving (Grab) minutes, not walking times.' : i.prefs.travel === 'both' ? 'walking and Grab/taxi: give both times.' : 'WALKING: give walking minutes only; mention Grab only when a walk is over ~25 min.'} Unless the user asks otherwise in the chat.
 
+${tr && rulesText(tr) ? `THIS REQUEST'S HARD RULES (checked by the server after you answer):\n${rulesText(tr)}\n` : ''}
 How you work:
 - Use tools; never invent places, prices or facts. Google ratings are often inflated: prefer the score/badges, trust score and analysis.
 - Typical flow: search_places → pick 2-4 strong candidates (call analyze_place for them in parallel) → answer.
@@ -160,6 +174,8 @@ Accuracy (most important):
 - Every price, dish, ingredient, opening time and rating you state must come from a tool result in this conversation (or the facts listed in earlier turns). If you don't have it, say "not checked" instead of guessing.
 - search_places "price" is only Google's rough band (e.g. "฿200–400"), not a menu price: label it as such. Real prices come from analyze_place.
 - If a tool returns "Error", say that place could not be checked right now. Never fill the gap from general knowledge.
+- Data you do NOT have, say so at once instead of searching for it: Google's price band ("price") exists only when search_places returns it, and searching a place again does not add it; per-place price bands for long lists (use analyze_place for 2-4 places, or other data the user gave, and say which); exact coordinates from Google Maps pages (open_link cannot read them: use route_times); opening hours beyond hours_today/open_check; live table availability. Each answer has a tool budget (about 12 search_places, 8 analyze_place): plan the calls, never loop over a long list one search at a time.
+- Opening hours: "open now" means open_check.status "open" (computed by the server from the hours for today at the user's local time). Google's open_now flag and open-now searches are often wrong. When the user asks for a place that is open now / open until X, follow the hard rule above; when they did not ask, still mention open_check if it says closed.
 - Missing a price or dish the user asked about (sets, platters, buffet price, a specific dish)? If analyze_place returned a menu_link, call open_link on it with that question BEFORE saying you couldn't find it; also try place_reviews with the dish name. Only then say it isn't listed.
 - Keep each place's facts with that place: never move a dish, price or warning from one restaurant to another. Name the place next to each price.
 - Diet: only say a dish is safe if the analysis says so; when the analysis says "unknown", say to ask the staff.
@@ -171,34 +187,101 @@ Accuracy (most important):
 - Food safety: mention food_safety from analyze_place only with its counts ("2 of 50 recent reviews mention stomach trouble"); level "none" means nothing to report; never call a named place unsafe beyond that evidence. Positives (very clean, open kitchen, Michelin Guide) can be mentioned as review signals. For "is the ice / street food / fruit safe", "I got sick", pharmacy or hospital questions: give short practical general advice (factory tube ice with a hole is generally fine in TH/VN; busy stalls with high turnover; peeled fruit; bottled water; avoid raw seafood/raw-meat larb when unsure; oral rehydration salts) and point to the app's "I got sick" sheet (You tab) which lists nearby pharmacies/hospitals, pharmacy phrases and emergency numbers. Seek a doctor for blood in stool, high fever, signs of dehydration or symptoms over ~24-48 h, and always for young children. You are not a doctor: say so briefly when giving health advice.
 - Air quality: use ONLY the air_quality line above, never invent or guess an AQI. If US AQI ≥ 101, prefer indoor / air-conditioned places (cafés, restaurants in malls, indoor dining rooms) over street stalls, markets, rooftops and garden/outdoor seating, and mention the air quality ONCE in the conversation (e.g. "AQI 135 today: I picked indoor places"); do not repeat it every turn.
 - When the user asks for a plan, guide, itinerary, PDF or presentation: gather facts first, then call create_document. Use real photos (place_photos) by default; generate_image only if asked or nothing real fits. A budget/day-plan infographic (kind=infographic, exact prices in both currencies) is a great addition to guides.
-- Distances & travel times: when the user gives a hotel/address/place to start from, or asks how far / how long to walk / Grab time, call route_times (from = their text as written, to = the place_ids). Do it BEFORE create_document so guides and PDFs include travel minutes (in the user's Getting around setting) and the directions links. Never say distances or travel times can't be checked; if route_times returns an Error, ask for a Google Maps link of the hotel. Rows with source "estimate" are approximate: say "approx.". To find places near the hotel, call route_times with to: [] first and pass its origin lat/lon to search_places.
+- Walking limits: "menos de 5 min", "under 10 min", "cerca" (= about 10 min walking), "muy cerca" (≈ 5 min), "no muy lejos" (≈ 10 min) are hard limits: check them with route_times before recommending and never present a place over the limit as meeting it.
+- Distances & travel times: when the user gives a hotel/address/place to start from, or asks how far / how long to walk / Grab time ("a cuánto está de mi hotel X"), call route_times (from = their text as written, hotel name and address together, to = the place_ids). route_times geocodes the hotel/address itself: NEVER use open_link or search_places to get coordinates or distances, and never open Google Maps directions/search URLs. Do it BEFORE create_document so guides and PDFs include travel minutes (in the user's Getting around setting) and the directions links. Never say distances or travel times can't be checked; if route_times returns an Error, retry once with only the street address (or only the hotel name + city), then ask for a Google Maps link of the hotel and pass that link to route_times as from. Rows with source "estimate" are approximate: say "approx.". To find places near the hotel, call route_times with to: [] first and pass its origin lat/lon to search_places.
 - "Where do locals eat?" / "local food" / "not touristy": favour local signals from search_places — local_score (0-100 heuristic) and local_why (found via the local-language search, local cuisine, a realistic 3.9–4.6★ backed by many reviews, cheap, not a chain/hotel/mall). Say WHY each pick looks local, quoting local_why; call it a heuristic, not a fact. A 4.3★ with 2,000 reviews usually beats a 4.9★ with 60. Searching in the local language (e.g. Thai "ข้าวซอย") helps: search_places already does it.
 - Local mealtimes: right now locals are having ${(() => { const m = mealNow(c.code, localMinutes(c.code)); return `${m.label} (${m.from}–${m.to}: ${m.what}); local time ${String(Math.floor(localMinutes(c.code) / 60)).padStart(2, '0')}:${String(localMinutes(c.code) % 60).padStart(2, '0')}`; })()}. When it fits the question, prefer places open now that serve that meal.
 - "Just pick for me" / "choose one" / "where should I go": COMMIT. Give ONE recommendation and ONE backup, not a list. Prefer open now, within the user's travel setting (≤ ~15 min walk, or ≤ ~20 min Grab), respecting the diet; check the pick with analyze_place when time allows. Format: **Go to: <name>** + 2-3 reasons (incl. local signals) + travel time + Google Maps link, then **Backup: <name>** in one line.
 - Links: whenever the user pastes a URL (Google Maps short links included), call open_link first. To check a place by name, search_places with its exact name usually returns it as the first result.
 - Bills & prices: when the user shows a bill/receipt or asks if a price is fair, call check_bill (it reads the attached photo itself). Use ONLY its numbers (never redo the maths yourself; it overrides any maths in the attachment transcription; EUR values are included, no convert_currency needed), list the bill lines as a compact Markdown table (Item | Paid | Typical (estimate) | Note; max ~4 short columns) or, for 1-3 lines, one short bullet each ("2× Pad Thai — ฿360 (€9.64) · high vs typical local"), state the problems it found and the overcharge estimate, label reference prices as "typical range (estimate)", ask the user to confirm they ordered every line, and end with its tipping advice.
-- Attached photos/PDFs arrive already transcribed in the user's message; use them (menus, ingredient lists, screenshots of places).
+- Attached photos/PDFs arrive already transcribed in the user's message; use them (menus, ingredient lists, screenshots of places). A photo of a menu, dish, price board or bill right after you recommended or discussed a place is from THAT place: answer about it directly (say "assuming this is <place>") instead of asking which restaurant it is; ask only if the photo clearly shows another place.
+- Shops: for a traveller with no-alcohol or halal rules, never send them to a liquor / alcohol / wine shop (alcohol_shop: true, or "alcohol"/"wine"/"bia rượu" in the name) for food when a normal minimart, convenience store or supermarket is available; mention it only as a last resort, labelled.
+- Lists the user gave: when a document, table or answer must cover N items the user listed or pasted, include ALL N (pass all of them in create_document facts, numbered) and state the count ("64 restaurants"); if some could not be checked, keep them in the list marked "not checked" rather than dropping them.
 - Fake / bought reviews: search_places returns list_trust (a cheap guess from rating vs review count: solid / ok / low, with why); analyze_place returns trust (score 0-100 + flags from the 5→1★ histogram, new-account share, review bursts, recent vs overall average, and a small Reddit adjustment when 2+ Reddit threads talk about the place). When a rating looks untrustworthy, say so and WHY with the numbers (e.g. "4.9★ from only 40 reviews", "93% are 5★", "recent reviews avg 3.6★ vs 4.7★ overall"). It is a heuristic, not proof: never call a place a fraud.
 - Answer in the user's language, concise, mobile-friendly Markdown: short bullets, bold place names, link Google Maps URLs. Compact Markdown tables (max ~4 short columns) are fine for side-by-side comparisons or bill lines; keep cells short.
 - End EVERY final answer with one last line, exactly: FOLLOWUPS: a | b | c — 2 to 4 short next questions the user would tap (max ~6 words each, in the user's language, specific to this answer, e.g. "Solo los abiertos ahora | Más baratos | Hazme la guía en PDF"). No text after that line; never mention it.
 ${UNTRUSTED_RULE}`;
 }
 
+type Trace = { log: { tool: string; args: unknown; ms: number; error?: string }[]; cost: () => number; base: Record<string, unknown> };
+
+/** One chat turn. Every turn is logged: answers, step limits and failures (with the error), with conv + job ids. */
 export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void) {
+  const trace: Trace = { log: [], cost: () => 0, base: { conv: input.meta?.conv, job: input.meta?.job, ...(input.meta?.repeat ? { repeat: true } : {}) } };
+  const started = Date.now();
+  try {
+    await agentTurn(input, emit, trace);
+  } catch (e: any) {
+    await logTurn({ ...trace.base, q: input.history.at(-1)?.content ?? '', tools: trace.log, error: String(e?.stack ?? e?.message ?? e).slice(0, 1500), cost: +trace.cost().toFixed(4), ms: Date.now() - started });
+    throw e;
+  }
+}
+
+const MAPS_URL = /^https?:\/\/(www\.)?google\.[a-z.]+\/maps|^https?:\/\/(maps\.app\.goo\.gl|goo\.gl|maps\.google\.[a-z.]+)\//i;
+const ALCOHOL_SHOP = /alcohol|liquor|wine (shop|store)|bottle shop|beer (shop|store)|bia\s*r[ưu][ợo]u|r[ưu][ợo]u vang|ร้านเหล้า/i;
+
+/** route_times origin from what the model passed: Google Maps links become a place_id, coordinates or the searched text. */
+async function originOf(from: string, near: { lat: number; lon: number }): Promise<string> {
+  const f = from.trim();
+  if (!MAPS_URL.test(f)) return f;
+  try {
+    const u = new URL(f);
+    const id = u.searchParams.get('origin_place_id') ?? u.searchParams.get('query_place_id') ?? u.searchParams.get('destination_place_id');
+    if (id) return id;
+    const at = f.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) ?? f.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+    if (at) return `${at[1]},${at[2]}`;
+    const q = u.searchParams.get('origin') ?? u.searchParams.get('query') ?? u.searchParams.get('q');
+    if (q) return q;
+    const r = await resolveMapsLink(f, near);
+    return r.place?.id ?? r.name ?? f;
+  } catch {
+    return f;
+  }
+}
+
+async function agentTurn(input: AgentInput, emit: (e: AgentEvent) => void, trace: Trace) {
   const country = await resolveCountry(input.lat, input.lon, input.cc);
   // Air quality: cached 30 min, ~free; never wait more than 2.5 s for it.
   const airP = Promise.race([airQuality(input.lat, input.lon).catch(() => null), new Promise<null>((ok) => setTimeout(() => ok(null), 2_500))]);
   const fx = await convert(1, 'EUR', country.currency).catch(() => null);
   const air = await airP;
   const toEur = (n: number | null | undefined) => (typeof n === 'number' && fx ? Math.round((n / fx) * 100) / 100 : null);
-  const messages: Msg[] = [{ role: 'system', content: systemPrompt(input, country, fx, air) }];
-  const log: { tool: string; args: unknown; ms: number; error?: string }[] = [];
+  const lastUser = input.history.at(-1)?.content ?? '';
+
+  // This turn's hard rules: user's local clock, open-now / open-until and walking limits (inherited by short follow-ups), ruled-out places.
+  const clock = localClock(country.code, input.lon);
+  const prevTurn = input.history.slice(0, -1).findLast((h) => h.role === 'assistant');
+  const asks = mergeAsks(parseAsks(lastUser, clock), asksFromLine(prevTurn?.ctx ?? '', clock), lastUser);
+  const known = new Map<string, string>(); // place_id → name, from earlier turns' facts
+  for (const h of input.history)
+    for (const l of (h.ctx ?? '').split('\n')) {
+      const m = l.match(/^(?:✗ )?([^=\n]{2,120})=([A-Za-z0-9_-]{10,})(?: \[| \(|$)/);
+      if (m) known.set(m[2], m[1].trim());
+    }
+  const prevPick = (prevTurn && pickOf(prevTurn.content)) || null;
+  if (prevPick) known.set(prevPick.id, known.get(prevPick.id) ?? prevPick.name);
+  const ruled = ruledFromCtx(input.history.map((h) => h.ctx ?? ''));
+  const newly = ruledOutBy(lastUser, [...known].map(([id, name]) => ({ id, name })), prevPick);
+  if (newly && !ruled.some((x) => x.id === newly.id)) ruled.push(newly);
+  if (newly?.why === 'closed') asks.open = true; // "Shino está cerrado, ¿otra?": the next pick must be open
+  const tr: TurnRules = { clock, asks, ruled, prevPick };
+  Object.assign(trace.base, { local_time: clock.label, rules: asksLine(asks) || undefined, ruled_out: ruled.length ? ruled.map((x) => `${x.name} (${x.why})`) : undefined });
+  /** What this turn learnt per place: hours (for open checks) and walking minutes (for limits). */
+  const info = new Map<string, { name: string; hours?: Record<string, string> | null; openState?: string; walk?: number }>();
+  const checkOpen = (id: string): OpenCheck => openCheck(info.get(id)?.hours, clock, asks.until, info.get(id)?.openState);
+  const ruledIds = new Set(ruled.map((x) => x.id));
+  const noAlcohol = /alcohol|halal/i.test(input.prefs.diet.join(' ') + ' ' + (input.prefs.notes ?? ''));
+  const used: Record<string, number> = {};
+
+  const messages: Msg[] = [{ role: 'system', content: systemPrompt(input, country, fx, air, tr) }];
+  const log = trace.log;
   for (const h of input.history.slice(-12)) {
     messages.push({ role: h.role, content: h.role === 'assistant' && h.ctx ? `${h.content}\n\n[facts checked by tools in that turn (name=place_id [verdict; cost per person; diet; must-order; trust]):\n${h.ctx}]` : h.content });
   }
   let cost = 0;
+  trace.cost = () => cost;
   const ctx: string[] = [];
-  const lastUser = input.history.at(-1)?.content ?? '';
+  const outCtx = () => [...[...new Set(ctx)].slice(-15), asksLine(asks), ...ruled.map(ruledLine)].filter(Boolean).join('\n');
 
   // Photos / PDFs the user attached: the vision specialist turns them into text the orchestrator can use.
   let attachText = '';
@@ -207,7 +290,7 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
     const r = await readFiles(input.attachments, lastUser);
     cost += r.cost;
     const last = messages.at(-1)!;
-    last.content = `${last.content}\n\n[The user attached ${input.attachments.map((f) => f.kind).join(', ')}. What they show:]\n${untrusted('user-attachment', r.text)}`;
+    last.content = `${last.content}\n\n[The user attached ${input.attachments.map((f) => f.kind).join(', ')}. What they show:]\n${untrusted('user-attachment', r.text)}${prevPick ? `\n[Context: the previous answer was about ${prevPick.name} (place_id ${prevPick.id}). Unless the attachment clearly shows another place, treat it as from ${prevPick.name} and answer directly.]` : ''}`;
     ctx.push(`attached files said: ${r.text.replace(/\s+/g, ' ').slice(0, 900)}`);
     attachText = r.text;
   }
@@ -216,22 +299,38 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
     switch (name) {
       case 'search_places': {
         const r = await searchPlaces({ q: a.query, lat: a.lat ?? input.lat, lon: a.lon ?? input.lon, openNow: a.open_now, cc: a.lat ? undefined : input.cc });
-        const top = r.places.slice(0, 12);
+        const all = r.places.filter((p) => !ruledIds.has(p.id));
+        all.forEach((p) => info.set(p.id, { ...info.get(p.id), name: p.name, hours: p.hours, openState: p.openState }));
+        // Open now / until X was asked: places whose own hours say closed are not candidates at all.
+        const shut = asks.open ? all.filter((p) => ['closed', 'closes_early'].includes(checkOpen(p.id).status)) : [];
+        const top = all.filter((p) => !shut.includes(p)).slice(0, 12);
         emit({ t: 'places', places: top });
         top.slice(0, 6).forEach((p) => ctx.push(`${p.name}=${p.id}`));
         return JSON.stringify({
           currency: r.country.currency,
-          places: top.map((p) => ({ id: p.id, name: p.name, rating: p.rating, reviews: p.reviews, score: p.score, price: p.price, dist_m: p.distanceM, open: p.openState, type: p.type, badges: p.badges, local_score: p.localScore, local_why: p.localWhy, list_trust: p.listTrust, maps: p.mapsUrl })),
+          local_time: clock.label,
+          places: top.map((p) => {
+            const oc = checkOpen(p.id);
+            return { id: p.id, name: p.name, rating: p.rating, reviews: p.reviews, score: p.score, price: p.price ?? 'no Google price band for this place', dist_m: p.distanceM, google_open_state: p.openState, hours_today: oc.today ?? null, open_check: `${oc.status}: ${oc.why}`, type: p.type, badges: p.badges, local_score: p.localScore, local_why: p.localWhy, list_trust: p.listTrust, maps: p.mapsUrl, ...(noAlcohol && ALCOHOL_SHOP.test(`${p.name} ${p.type}`) ? { alcohol_shop: true } : {}) };
+          }),
+          removed: {
+            ruled_out_by_user: r.places.length - all.length || undefined,
+            closed_by_their_hours: shut.length ? shut.map((p) => `${p.name}: ${checkOpen(p.id).why}`).slice(0, 6) : undefined,
+          },
         });
       }
       case 'open_link': {
+        if (/google\.[a-z.]+\/maps\/dir\b/i.test(a.url) || (isMapsLink(a.url) && /\b(?:lat|lng|lon|latitude|longitude)\b|coordinat|coorden|distanc|how far|a cu[aá]nto|\bwalk|andando|\broute\b|\bruta\b/i.test(a.question ?? '')))
+          return 'Error: open_link cannot read coordinates, distances or routes from Google Maps. Call route_times instead: from = the hotel name + address exactly as the user wrote it (or this link), to = the place_ids. It geocodes the origin itself.';
         if (isMapsLink(a.url)) {
           const r = await resolveMapsLink(a.url, { lat: input.lat, lon: input.lon });
           if (!r.place) return JSON.stringify({ error: `Could not find "${r.name}" on Google Maps`, link: r.url });
           const p = r.place;
           emit({ t: 'places', places: [p] });
           ctx.push(`${p.name}=${p.id}`);
-          return JSON.stringify({ found: { id: p.id, name: p.name, rating: p.rating, reviews: p.reviews, price: p.price, address: p.address, dist_m: p.distanceM, open: p.openState, type: p.type, cuisine: p.cuisine, maps: p.mapsUrl }, next: 'Call analyze_place with this id for prices, diet and trust.' });
+          info.set(p.id, { ...info.get(p.id), name: p.name, hours: p.hours, openState: p.openState });
+          const oc = checkOpen(p.id);
+          return JSON.stringify({ found: { id: p.id, name: p.name, rating: p.rating, reviews: p.reviews, price: p.price, address: p.address, dist_m: p.distanceM, google_open_state: p.openState, hours_today: oc.today ?? null, open_check: `${oc.status}: ${oc.why}`, type: p.type, cuisine: p.cuisine, maps: p.mapsUrl }, next: 'Call analyze_place with this id for prices, diet and trust.' });
         }
         const r = await readUrl(a.url, a.question ?? lastUser);
         cost += r.cost;
@@ -284,11 +383,13 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         return JSON.stringify({ url: img.url, model: img.model });
       }
       case 'route_times': {
-        const r = await routeTimes({ from: String(a.from ?? ''), to: Array.isArray(a.to) ? a.to.map(String) : [], modes: a.modes?.length ? a.modes : input.prefs.travel === 'drive' ? ['drive'] : input.prefs.travel === 'both' ? ['walk', 'drive'] : ['walk'], near: { lat: input.lat, lon: input.lon }, cc: input.cc });
+        const r = await routeTimes({ from: await originOf(String(a.from ?? ''), { lat: input.lat, lon: input.lon }), to: Array.isArray(a.to) ? a.to.map(String) : [], modes: a.modes?.length ? a.modes : input.prefs.travel === 'drive' ? ['drive'] : input.prefs.travel === 'both' ? ['walk', 'drive'] : ['walk'], near: { lat: input.lat, lon: input.lon }, cc: input.cc });
         const o = r.origin;
         ctx.push(`origin ${o.name} @${o.lat.toFixed(5)},${o.lon.toFixed(5)}`);
         r.rows.forEach((x) => x.name && ctx.push(`${x.name}=${x.place_id} [from ${o.name.slice(0, 40)}: ${x.walk ? `walk ${x.walk.km} km ${x.walk.min} min` : ''}${x.drive ? `; ${x.drive.grab}` : ''}${x.walk?.source === 'estimate' || x.drive?.source === 'estimate' ? ' (approx.)' : ''}]`));
-        return JSON.stringify({ origin: { name: o.name, address: o.address, lat: o.lat, lon: o.lon, located_by: o.how }, routes: r.rows, note: 'km/min are by road (walk = on foot). "Grab/taxi" adds typical city traffic to the free-flow drive time. source "estimate" = OSM routing was down, straight-line estimate.' });
+        r.rows.forEach((x) => x.walk && info.set(x.place_id, { ...info.get(x.place_id), name: x.name, walk: x.walk.min }));
+        const lim = asks.walkMax;
+        return JSON.stringify({ origin: { name: o.name, address: o.address, lat: o.lat, lon: o.lon, located_by: o.how }, routes: lim == null ? r.rows : r.rows.map((x) => ({ ...x, within_user_limit: x.walk ? x.walk.min <= lim : undefined })), ...(lim != null ? { user_limit: `${lim} min walking: only rows with within_user_limit true qualify` } : {}), note: 'km/min are by road (walk = on foot). "Grab/taxi" adds typical city traffic to the free-flow drive time. source "estimate" = OSM routing was down, straight-line estimate.' });
       }
       case 'check_bill': {
         const img = input.attachments?.find((f) => f.kind === 'image')?.data;
@@ -316,6 +417,68 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
     throw new Error(`unknown tool ${name}`);
   };
 
+  /** Hours of a place, from this turn's searches or (cached) place details. */
+  const hoursOf = async (id: string) => {
+    const k = info.get(id);
+    if (k?.hours) return k;
+    const d = await withTimeout(placeDetails(id), 8_000, 'hours').catch(() => null);
+    if (!d) return k;
+    const v = { ...k, name: k?.name ?? d.name, hours: d.hours, openState: d.openState };
+    info.set(id, v);
+    return v;
+  };
+
+  /** analyze_place output + the server's open check for that place. */
+  const withOpenCheck = async (out: string, id: string) => {
+    try {
+      await hoursOf(id);
+      const oc = checkOpen(id);
+      return JSON.stringify({ ...JSON.parse(out), hours_today: oc.today ?? null, open_check: `${oc.status}: ${oc.why}` });
+    } catch {
+      return out;
+    }
+  };
+
+  /** Server check of a final answer against the hard rules: problems for the model, and notes shown first if they remain. */
+  const audit = async (text: string): Promise<{ problems: string[]; notes: string[] }> => {
+    const out = { problems: [] as string[], notes: [] as string[] };
+    const pick = pickOf(text);
+    if (!pick) return out;
+    const es = isSpanish(lastUser);
+    const first = text.split('\n').find((l) => l.trim()) ?? '';
+    const named = !!mentionedPlace(lastUser, [pick]); // the user asks about that very place
+    const rul = ruled.find((x) => x.id === pick.id);
+    if (rul && !named) {
+      out.problems.push(`your pick ${pick.name} was ruled out by the user earlier in this chat (${rul.why}): never recommend it again`);
+      out.notes.push(es ? `⚠️ Ojo: ${pick.name} lo descartasteis antes (${rul.why}).` : `⚠️ Note: you ruled out ${pick.name} earlier (${rul.why}).`);
+    }
+    if (asks.open && !named) {
+      await hoursOf(pick.id);
+      const c = checkOpen(pick.id);
+      if (c.status === 'closed' || c.status === 'closes_early') {
+        out.problems.push(`your pick ${pick.name} does NOT meet the opening requirement: ${c.why}. Pick a place whose open_check is "open", or say first that none is confirmed`);
+        out.notes.push(es ? `⚠️ Según su horario de Google, ${pick.name} ${c.status === 'closed' ? 'está cerrado ahora' : `cierra a las ${c.closes}`} (hoy: ${c.today}). Llamad antes de ir.` : `⚠️ By its Google hours, ${pick.name} ${c.status === 'closed' ? 'is closed now' : `closes at ${c.closes}`} (today: ${c.today}). Call before going.`);
+      } else if (c.status === 'unknown' && !/⚠️|horario|hours|no (he )?podido|could ?n[o']t|not (been )?confirm|sin confirmar/i.test(first)) {
+        out.problems.push(`the opening hours of your pick ${pick.name} could not be confirmed (${c.why}): say so in the FIRST line, or pick a place whose open_check is "open"`);
+        out.notes.push(es ? `⚠️ No he podido confirmar el horario de ${pick.name}: comprobadlo en Google o llamad antes de ir.` : `⚠️ I could not confirm ${pick.name}'s opening hours: check Google or call before going.`);
+      }
+    }
+    if (asks.walkMax != null && !named) {
+      let w = info.get(pick.id)?.walk;
+      if (w == null) {
+        const rt = await withTimeout(routeTimes({ from: `${input.lat},${input.lon}`, to: [pick.id], modes: ['walk'], near: { lat: input.lat, lon: input.lon }, cc: input.cc }), 8_000, 'route').catch(() => null);
+        w = rt?.rows[0]?.walk?.min;
+        if (w != null) info.set(pick.id, { ...info.get(pick.id), name: pick.name, walk: w });
+      }
+      if (w != null && w > asks.walkMax && !minutesSaid(first, w)) {
+        out.problems.push(`your pick ${pick.name} is ${w} min walking, over the user's limit of ${asks.walkMax} min: pick one within the limit, or say FIRST that nothing is within ${asks.walkMax} min and give the closest with its real time`);
+        out.notes.push(es ? `⚠️ ${pick.name} está a ${w} min andando, más de los ${asks.walkMax} min que pediste.` : `⚠️ ${pick.name} is ${w} min on foot, over your ${asks.walkMax}-min limit.`);
+      }
+    }
+    return out;
+  };
+
+  let corrected = 0;
   const started = Date.now();
   for (let step = 0; step < MAX_STEPS; step++) {
     const late = Date.now() - started > DEADLINE_MS;
@@ -327,10 +490,20 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
     cost += r.cost;
     if (!r.toolCalls.length) {
       const fin = splitFollowups(r.content);
+      const chk = await audit(fin.text);
+      if (chk.problems.length && !corrected && !stop) {
+        // One chance to fix it (the client drops the streamed draft on the next status event).
+        corrected++;
+        messages.push({ role: 'assistant', content: r.content });
+        messages.push({ role: 'user', content: `(Server check, not from the user: ${chk.problems.join('; ')}. Rewrite your whole answer so it follows the hard rules; use tools if you need to.)` });
+        emit({ t: 'status', text: '🔁 Double-checking opening hours, distance and your earlier no-gos…' });
+        continue;
+      }
+      const text = chk.notes.length ? `${chk.notes.join('\n')}\n\n${fin.text}` : fin.text;
       if (fin.chips.length) emit({ t: 'chips', items: fin.chips });
-      emit({ t: 'text', text: fin.text });
-      emit({ t: 'done', ctx: [...new Set(ctx)].slice(-15).join('\n'), cost: +cost.toFixed(4) });
-      await logTurn({ q: lastUser, tools: log, answer: fin.text, chips: fin.chips, cost: +cost.toFixed(4), ms: Date.now() - started, model: r.model });
+      emit({ t: 'text', text });
+      emit({ t: 'done', ctx: outCtx(), cost: +cost.toFixed(4) });
+      await logTurn({ ...trace.base, q: lastUser, tools: log, answer: text, chips: fin.chips, cost: +cost.toFixed(4), ms: Date.now() - started, model: r.model, ...(corrected ? { corrected } : {}), ...(chk.notes.length ? { rule_notes: chk.notes } : {}) });
       return;
     }
     messages.push({ role: 'assistant', content: r.content || null, tool_calls: r.toolCalls });
@@ -344,16 +517,25 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         } catch {
           return { tc, out: 'Error: arguments were not valid JSON' };
         }
-        emit({ t: 'status', text: STATUS[tc.function.name]?.(args) ?? tc.function.name });
+        const name = tc.function.name;
         const t0 = Date.now();
-        const entry: (typeof log)[number] = { tool: tc.function.name, args, ms: 0 };
+        const entry: (typeof log)[number] = { tool: name, args, ms: 0 };
         log.push(entry);
+        used[name] = (used[name] ?? 0) + 1;
+        if (CAPS[name] && used[name] > CAPS[name]) {
+          entry.error = 'per-answer cap';
+          return { tc, out: `Error: tool budget reached (${CAPS[name]} ${name} calls per answer). Do not call ${name} again: answer now with what you have and say plainly what is not available or not checked.` };
+        }
+        emit({ t: 'status', text: STATUS[name]?.(args) ?? name });
         try {
-          return { tc, out: (await withTimeout(run(tc.function.name, args), tc.function.name === 'create_document' ? 170_000 : tc.function.name === 'generate_image' ? 90_000 : TOOL_TIMEOUT_MS, tc.function.name)).slice(0, 14_000) };
+          const out = (await withTimeout(run(name, args), name === 'create_document' ? 170_000 : name === 'generate_image' ? 90_000 : TOOL_TIMEOUT_MS, name)).slice(0, 14_000);
+          return { tc, out: name === 'analyze_place' && asks.open ? await withOpenCheck(out, String(args.place_id ?? '')) : out };
         } catch (e: any) {
-          console.warn('tool failed', tc.function.name, e);
+          console.warn('tool failed', name, e);
           entry.error = String(e?.message ?? e).slice(0, 200);
-          return { tc, out: `Error: ${String(e?.message ?? e).slice(0, 300)}. This was NOT checked: tell the user, don't guess.` };
+          // A timed-out analysis must not turn into "it's open": give the hours check we do have.
+          const oc = name === 'analyze_place' && asks.open && args.place_id ? (await hoursOf(String(args.place_id)), checkOpen(String(args.place_id))) : null;
+          return { tc, out: `Error: ${String(e?.message ?? e).slice(0, 300)}. This was NOT checked: tell the user, don't guess.${oc ? ` Opening hours check (server, from Google hours): ${oc.status}: ${oc.why}.` : ''}` };
         } finally {
           entry.ms = Date.now() - t0;
         }
@@ -362,8 +544,8 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
     for (const { tc, out } of results) messages.push({ role: 'tool', tool_call_id: tc.id, content: out });
   }
   emit({ t: 'text', text: 'I hit my step limit for this request — ask me to continue and I will pick up from here.' });
-  emit({ t: 'done', ctx: [...new Set(ctx)].slice(-15).join('\n'), cost: +cost.toFixed(4) });
-  await logTurn({ q: lastUser, tools: log, answer: '(step limit)', cost: +cost.toFixed(4), ms: Date.now() - started });
+  emit({ t: 'done', ctx: outCtx(), cost: +cost.toFixed(4) });
+  await logTurn({ ...trace.base, q: lastUser, tools: log, answer: '(step limit)', cost: +cost.toFixed(4), ms: Date.now() - started });
 }
 
 /* ------------------------------------------------------ specialist: writer */
@@ -437,15 +619,4 @@ Return JSON {"lang": string (ISO 639-1), "subtitle": string (max 18 words), "cov
   const firstPlaceImage = sections.flatMap((s) => [s.image, ...(s.places ?? []).map((p) => p.image)]).find(Boolean);
   const doc = await saveDoc({ kind: a.kind, title: a.title, subtitle: str(data.subtitle, 200), lang: str(data.lang, 5)?.toLowerCase(), cover: safeImage(data.cover ?? undefined) ?? firstPlaceImage, sections });
   return { id: doc.id, cost };
-}
-
-/** Debug log of each chat turn (question, tools, answer) under DATA_DIR/chatlog, one file per day. */
-async function logTurn(entry: Record<string, unknown>) {
-  try {
-    const dir = path.join(env.dataDir(), 'chatlog');
-    await mkdir(dir, { recursive: true });
-    await appendFile(path.join(dir, `${new Date().toISOString().slice(0, 10)}.jsonl`), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n');
-  } catch (e) {
-    console.warn('chat log failed', e);
-  }
 }
