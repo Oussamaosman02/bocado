@@ -1280,3 +1280,32 @@ body:has(.pwa-banner:not([hidden])) .chat .msg { scroll-margin-bottom: calc(var(
 .ck-yn button.on small { color: #fff; }
 .ck-empty { padding: 30px 4px; font-size: 17px; display: grid; gap: 14px; }
 #airBody .switch { margin-top: 14px; }
+
+/* ------------------------------------------------ phone fixes (Brave Android, 405 css px, dark) */
+/* Pull-to-refresh / overscroll navigation reloaded the whole app; inner scrollers keep their own scrolling. */
+html, body { overscroll-behavior-y: none; }
+/* Sticky bars are opaque: Brave Android does not blur backdrop-filter here, so text showed through them. */
+.top, .sticky-tools { background: var(--bg); backdrop-filter: none; -webkit-backdrop-filter: none; }
+.chat-top { background: var(--bg); }
+/* The Ask AI placeholder stays on one line. */
+.askbar textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Currency pill: full "₫100,000 ≈ €3.20" when there is room, "₫⇄€" on narrow phones. */
+.fx-short { display: none; }
+@media (max-width: 430px) {
+  .top { gap: 6px; padding-left: 14px; padding-right: 14px; }
+  .loc { gap: 6px; }
+  .loc-text b { font-size: 20px; }
+  .top .pill { padding: 6px 9px; }
+  .top .round { width: 34px; height: 34px; }
+  .pill.aqi { gap: 5px; }
+  .aqi-word, .fx-long { display: none; }
+  .fx-short { display: inline; }
+}
+/* Horizontal rows that scroll: fade the right edge while more is hidden there (JS toggles .more). */
+.chips.more, .pbody .actions.more {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+}
+/* Sticky bars sit flush under the header (app.ts sets --header to its real height), so nothing peeks through a gap. */
+.sticky-tools { top: var(--header, calc(64px + env(safe-area-inset-top))); }
+.chat-top { top: var(--header, calc(64px + env(safe-area-inset-top))); padding-top: 10px; }

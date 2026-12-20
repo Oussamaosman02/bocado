@@ -16,6 +16,8 @@ let deferred: BIPEvent | null = null;
 let showing: 'install' | 'update' | null = null;
 let waitingWorker: ServiceWorker | null = null;
 let installTimer = 0;
+/** Set by app.ts: true while a chat answer is streaming or a server job is still pending. */
+let isBusy: () => boolean = () => false;
 
 const isStandalone = () =>
   matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: minimal-ui)').matches || (navigator as Navigator & { standalone?: boolean }).standalone === true;
@@ -116,9 +118,20 @@ function showUpdate(w: ServiceWorker) {
      <button type="button" class="pwa-go" data-pwa="reload">Reload</button>
      <button type="button" class="pwa-x" data-pwa="later" aria-label="Later">×</button>`,
   );
+  applyQuietly(); // the update may land while the app is already in the background
 }
 
 let userAskedReload = false;
+let quietUpdate = false;
+/** A waiting update is applied quietly while the page is hidden and nothing is running; it reloads only if the
+    page is still hidden when the new worker takes over. The user never sees a reload while looking at the app. */
+function applyQuietly() {
+  const w = waitingWorker;
+  if (document.visibilityState !== 'hidden' || !w || w.state !== 'installed' || userAskedReload || quietUpdate) return;
+  try { if (isBusy()) return void setTimeout(applyQuietly, 30_000); } catch { return; } // answer running: try again later
+  quietUpdate = true;
+  w.postMessage({ type: 'SKIP_WAITING' });
+}
 function applyUpdate() {
   const w = waitingWorker;
   userAskedReload = true;
@@ -133,8 +146,11 @@ function registerSW() {
   if (!('serviceWorker' in navigator)) return;
   const sw = navigator.serviceWorker;
   sw.addEventListener('controllerchange', () => {
-    if (userAskedReload) location.reload(); // only when the user tapped Reload (first install also fires this)
+    // only when the user tapped Reload, or after a quiet update while still hidden (first install also fires this)
+    if (userAskedReload || (quietUpdate && document.visibilityState === 'hidden')) location.reload();
+    else if (quietUpdate && waitingWorker && showing !== 'update') showUpdate(waitingWorker); // back on screen: banner as before
   });
+  document.addEventListener('visibilitychange', applyQuietly);
   const go = () =>
     sw
       .register('/sw.js')
@@ -176,7 +192,8 @@ function openViewFromUrl() {
 
 /* ---------------------------------------------------------------- init */
 
-export function initPwa() {
+export function initPwa(opts: { busy?: () => boolean } = {}) {
+  if (opts.busy) isBusy = opts.busy;
   openViewFromUrl();
   registerSW();
   countVisit();

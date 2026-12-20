@@ -6,14 +6,15 @@
 //  - Push: "your answer is ready" from the server (src/lib/server/jobs.ts), shown only when no Bocado window is
 //    on screen; tapping it opens that chat.
 //  - Updates: a new worker waits until the page asks it to take over (SKIP_WAITING, sent by
-//    src/scripts/pwa.ts from the "New version ready" banner); the first install activates at once.
+//    src/scripts/pwa.ts from the "New version ready" banner, or quietly while the page is hidden and no chat
+//    answer is running); the first install activates at once.
 const SHELL = 'bocado-shell-v19';
 const PRECACHE = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 const NAV_TIMEOUT = 7000; // on lie-fi, fall back to the cached shell after this long (if we have one)
 
 self.addEventListener('install', (e) => {
-  // No skipWaiting here: an update waits for the user's "Reload" tap so a running page never
-  // swaps workers (and caches) underneath itself. First installs activate immediately anyway.
+  // No skipWaiting here: an update waits for the user's "Reload" tap (or for the page to be hidden and idle)
+  // so a page on screen never swaps workers (and caches) underneath itself. First installs activate at once.
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(PRECACHE.map((u) => new Request(u, { cache: 'reload' })))));
 });
 self.addEventListener('activate', (e) => {

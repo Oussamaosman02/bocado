@@ -96,14 +96,63 @@ const store = {
       return d;
     }
   },
-  set(k: string, v: unknown) {
-    try {
-      localStorage.setItem(`bocado:${k}`, JSON.stringify(v));
-    } catch {
-      /* private mode / quota */
+  /** Never throws. On a full quota: trim the big caches (freeSpace), then retry once, with `again()` if given. */
+  set(k: string, v: unknown, again?: () => unknown) {
+    for (let i = 0; i < 2; i++) {
+      try {
+        localStorage.setItem(`bocado:${k}`, JSON.stringify(i && again ? again() : v));
+        return;
+      } catch (e) {
+        if (i || !isQuota(e)) return; // private mode / still full
+        freeSpace(k);
+      }
     }
   },
 };
+const isQuota = (e: unknown) => e instanceof DOMException && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+/* localStorage caps (the phone gives ~5 MB to everything): chats, chat places and analyses are trimmed when saved.
+   After a quota error `tight` halves them for the rest of the session. */
+let tight = false;
+const CAP = { chats: () => (tight ? 15 : 30), archivedBytes: 8_000, archived: () => (tight ? 0 : 20), analyses: () => (tight ? 60 : 150), chatPlaces: () => (tight ? 20 : 60) };
+/** Newest 30 open chats, the open/pending ones, and archived chats only while they are small. */
+function capConvs(list: Conv[]) {
+  const s = [...list].sort((a, b) => b.updated - a.updated);
+  const keep = new Set(s.filter((c) => !c.archived).slice(0, CAP.chats()).map((c) => c.id));
+  s.forEach((c) => (c.id === convId || c.pending) && keep.add(c.id));
+  s.filter((c) => c.archived && !keep.has(c.id) && JSON.stringify(c).length < CAP.archivedBytes).slice(0, CAP.archived()).forEach((c) => keep.add(c.id));
+  return s.filter((c) => keep.has(c.id));
+}
+/** Analyses as an LRU: insertion order is recency (putAnalysis moves a key to the end). */
+function trimAnalyses() {
+  const e = Object.entries(analyses);
+  if (e.length > CAP.analyses()) analyses = Object.fromEntries(e.slice(-CAP.analyses()));
+  return analyses;
+}
+function putAnalysis(id: string, a: Analysis) {
+  delete analyses[id];
+  analyses[id] = a;
+  store.set('analyses', trimAnalyses(), trimAnalyses);
+}
+/** Chat places: those a kept chat still shows (data-id in its answer cards) plus the newest few. */
+function trimChatPlaces(): [string, Place][] {
+  const used = new Set<string>();
+  for (const c of convs) for (const t of c.turns) for (const m of t.extras?.matchAll(/data-id="([^"]+)"/g) ?? []) used.add(m[1]);
+  const all = [...chatPlaces];
+  const keep = all.filter(([id], i) => used.has(id) || i >= all.length - CAP.chatPlaces()).slice(-250);
+  if (keep.length < all.length) { chatPlaces.clear(); keep.forEach(([id, p]) => chatPlaces.set(id, p)); }
+  return keep;
+}
+/** Quota hit while saving `skip`: tighten the caps and rewrite the other big keys smaller. */
+function freeSpace(skip: string) {
+  tight = true;
+  const w = (k: string, v: () => unknown) => { if (k !== skip) try { localStorage.setItem(`bocado:${k}`, JSON.stringify(v())); } catch { /* still full */ } };
+  try {
+    w('lastPlaces', () => places.slice(0, 20));
+    w('analyses', trimAnalyses);
+    w('chatPlaces', trimChatPlaces);
+    w('chats', () => (convs = capConvs(convs)));
+  } catch { /* early boot: state not there yet */ }
+}
 
 let prefs: Prefs = store.get('prefs', { diet: ['no-pork'], notes: '', homeCurrency: 'EUR', partySize: 2, chinese: true });
 { const n = normalizeProfile(prefs); prefs = { ...prefs, diet: n.diet, allergies: n.allergies, spice: n.spice }; } // old diet strings keep their meaning
@@ -285,7 +334,11 @@ function renderFxChip() {
   const cur = localCurrency();
   const step = cur === 'VND' ? 100000 : ['KRW', 'IDR', 'LAK', 'KHR'].includes(cur) ? 10000 : cur === 'JPY' ? 1000 : 100;
   const h = toHome(step, cur);
-  $('fxLabel').textContent = h != null && cur !== prefs.homeCurrency ? `${money(step, cur)} ≈ ${money(h, prefs.homeCurrency)}` : prefs.homeCurrency;
+  const sym = (c: string) => money(0, c).replace(/[\d.,\s]/g, '') || c;
+  // full "₫100,000 ≈ €3.20" on wide screens, compact "₫⇄€" on narrow ones (CSS picks), so the place name has room
+  $('fxLabel').innerHTML = h != null && cur !== prefs.homeCurrency
+    ? `<span class="fx-long">${esc(`${money(step, cur)} ≈ ${money(h, prefs.homeCurrency)}`)}</span><span class="fx-short">${esc(`${sym(cur)}⇄${sym(prefs.homeCurrency)}`)}</span>`
+    : esc(prefs.homeCurrency);
 }
 function fxDialog() {
   let a = localCurrency();
@@ -325,6 +378,24 @@ function setLoc(l: Loc) {
   renderFxChip();
   renderGate();
   loadAir();
+  dropFarResults();
+}
+/** Results from another city (user flew / GPS moved far): clear them instead of listing places 10 000 km away.
+    The query stays in the box; nothing is searched until the user asks. */
+let movedNote = false;
+function dropFarResults() {
+  if (!loc) return;
+  const near = Math.min(...places.filter((p) => p.lat).map((p) => haversine(loc!, p)));
+  if (places.length && Number.isFinite(near) && near > 30_000) {
+    places = [];
+    searchCenter = null;
+    store.set('lastPlaces', []);
+    movedNote = true;
+    $('searchArea').hidden = true;
+    map?.setView([loc.lat, loc.lon], 15);
+    renderAll();
+  }
+  if (movedNote) setStatus(`You moved: search again for places near ${loc.label}`);
 }
 const nominatim = (path: string) => fetch(`https://nominatim.openstreetmap.org/${path}${path.includes('?') ? '&' : '?'}accept-language=en`).then((r) => r.json());
 function gps(): Promise<boolean> {
@@ -779,6 +850,19 @@ function chipRow(el: HTMLElement) {
     s.onclick = openPrefs;
     el.append(s);
   }
+  edgeFade(el);
+}
+/* Horizontal rows (filter chips, place actions) fade at the right edge while more is hidden there; the fade goes
+   away once scrolled to the end. ResizeObserver catches a row becoming visible (map tab, place sheet). */
+const fadeRO = typeof ResizeObserver === 'function' ? new ResizeObserver((es) => es.forEach((e) => setFade(e.target as HTMLElement))) : null;
+const setFade = (el: HTMLElement) => el.classList.toggle('more', el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+function edgeFade(el: HTMLElement) {
+  if (!el.dataset.fade) {
+    el.dataset.fade = '1';
+    el.addEventListener('scroll', () => setFade(el), { passive: true });
+    fadeRO?.observe(el);
+  }
+  requestAnimationFrame(() => setFade(el));
 }
 
 /* ---- the filters sheet edits a draft; "Show N places" commits it ---- */
@@ -925,6 +1009,7 @@ async function search(q: string, center?: { lat: number; lon: number }) {
     if (!center && r.country?.code && r.country.code !== 'XX' && loc!.cc?.toUpperCase() !== r.country.code) setLoc({ ...loc!, cc: r.country.code.toLowerCase() });
     places = r.places;
     searchCenter = c;
+    movedNote = false;
     store.set('lastPlaces', places.slice(0, 60));
     const extra = r.queries.filter((x) => x.tag !== 'en').map((x) => `“${x.q}”`).join(' · ');
     setStatus(extra ? `Also searched ${extra}` : '');
@@ -1303,7 +1388,7 @@ async function openPlace(p: Place) {
     <div class="pbody">
       <div>
         <h1>${esc(p.name)}</h1>
-        <div class="meta">${p.rating ? `<b>${p.rating.toFixed(1)}</b><span class="star">★</span><span>(${p.reviews.toLocaleString()})</span>` : ''}<span>· ${esc(p.cuisine ?? p.type)}</span>${p.price ? `<span>· ${esc(p.price)}</span>` : ''}${d != null ? `<span>· ${distLabel(d)} (${metersLabel(d)})</span>` : ''}</div>
+        <div class="meta">${p.rating ? `<b>${p.rating.toFixed(1)}</b><span class="star">★</span><span>(${p.reviews.toLocaleString()})</span>` : ''}<span>· ${esc(p.cuisine ?? p.type)}</span>${p.price ? `<span>· ${esc(p.price)}</span>` : ''}${d != null ? `<span>· ${distLabel(d)}${distLabel(d).endsWith(' min') ? ` (${metersLabel(d)})` : ''}</span>` : ''}</div>
         <div class="meta" id="pOpen">${p.openState ? `<span class="${p.openNow ? 'open' : 'closed'}">${esc(p.openState)}</span>` : ''}</div>
         <div class="tags" style="margin-top:6px">${p.badges.map((b) => (BADGE[b] ? `<span class="tag ${BADGE[b][0]}">${BADGE[b][1]}</span>` : '')).join('')}</div>
       </div>
@@ -1709,7 +1794,7 @@ function renderAirChip() {
   b.hidden = !air;
   if (!air) return;
   b.className = `pill aqi aqi-${air.band}`;
-  b.innerHTML = `<span class="aqi-dot" aria-hidden="true"></span>AQI ${air.aqi}`;
+  b.innerHTML = `<span class="aqi-dot" aria-hidden="true"></span><span class="aqi-word">AQI </span>${air.aqi}`;
   b.setAttribute('aria-label', `Air quality ${air.aqi}, ${air.label}. Details`);
 }
 document.getElementById('aqiBtn')?.addEventListener('click', () => openAir());
@@ -1797,6 +1882,7 @@ function renderActions(p: Place, pr: Profile | null) {
     `<button class="act" id="aShare"><span class="bubble">${ICON.share}</span>Share</button>`,
   ].filter(Boolean);
   $('pActions').innerHTML = items.join('');
+  edgeFade($('pActions'));
   $('aAi').onclick = () => runAi(p);
   $('aCook').onclick = () => openCookCard();
   const share = document.getElementById('aShare');
@@ -1834,9 +1920,7 @@ async function runAi(p: Place) {
       if (c && currentPlace?.id === p.id) c.innerHTML = `<span class="spinner"></span> Google is slow right now, still working… (up to a minute)`;
     }, 25_000);
     const a = await api<Analysis>('/api/analyze', { placeId: p.id, prefs, query: lastQuery }, 120_000).finally(() => clearTimeout(slow));
-    analyses[p.id] = a;
-    analyses = Object.fromEntries(Object.entries(analyses).slice(-120));
-    store.set('analyses', analyses);
+    putAnalysis(p.id, a);
     if (a.trust) rememberTrust(p.id, a.trust);
     if (currentPlace?.id === p.id) { if (a.trust) { trustView.trust = a.trust; renderTrust(p); } renderAiBlock(p); if (a.closure || a.scam || a.hygiene) renderSignals(p, a.closure, a.scam, a.hygiene); }
     renderAll();
@@ -1988,8 +2072,7 @@ async function checkTop() {
   await Promise.all([0, 1, 2, 3].map(async () => {
     for (let p = queue.shift(); p; p = queue.shift()) {
       try {
-        analyses[p.id] = await api<Analysis>('/api/analyze', { placeId: p.id, prefs, query: lastQuery });
-        store.set('analyses', analyses);
+        putAnalysis(p.id, await api<Analysis>('/api/analyze', { placeId: p.id, prefs, query: lastQuery }));
         renderAll();
       } catch {
         /* keep going */
@@ -2339,9 +2422,8 @@ function onChatTap(e: MouseEvent) {
   renderChat('none');
 }
 function saveConvs() {
-  convs.sort((a, b) => b.updated - a.updated);
-  if (convs.length > 80) convs = convs.slice(0, 80);
-  store.set('chats', convs);
+  convs = capConvs(convs);
+  store.set('chats', convs, () => (convs = capConvs(convs)));
   store.set('chatId', convId);
 }
 /** The open conversation, created on the first question (titled from it). */
@@ -2485,8 +2567,8 @@ function setupConvs() {
 }
 
 function placesStrip(ps: Place[]) {
-  ps.forEach((p) => chatPlaces.set(p.id, p));
-  store.set('chatPlaces', [...chatPlaces].slice(-250));
+  ps.forEach((p) => { chatPlaces.delete(p.id); chatPlaces.set(p.id, p); });
+  store.set('chatPlaces', trimChatPlaces(), trimChatPlaces);
   return `<div class="minicards">${ps.slice(0, 8).map((p) => `<button data-id="${esc(p.id)}">${p.thumbnail ? `<img src="${esc(p.thumbnail)}" alt="" loading="lazy">` : ''}<b>${esc(p.name)}</b><div class="small">★ ${p.rating ?? '–'} (${p.reviews}) · ${distLabel(distOf(p))}</div></button>`).join('')}</div>`;
 }
 const linkify = (html: string) => html.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
@@ -3051,7 +3133,7 @@ function paintMic(note = '') {
   b.classList.toggle('on', dictating);
   b.setAttribute('aria-pressed', String(dictating));
   b.setAttribute('aria-label', dictating ? 'Stop dictation' : 'Dictate');
-  askInput.placeholder = note || (dictating ? 'Listening… tap the mic to stop' : 'Ask or paste a link…');
+  askInput.placeholder = note || (dictating ? 'Listening… tap the mic to stop' : 'Ask anything…');
   if (note) setTimeout(() => askInput.placeholder === note && paintMic(), 4000);
 }
 function startDictation() {
@@ -3246,6 +3328,13 @@ function setupComposer() {
   });
 }
 
+// Sticky bars (.sticky-tools, .chat-top) sit right under the header: publish its real height as --header.
+{
+  const top = document.querySelector<HTMLElement>('.top');
+  const set = () => top && document.documentElement.style.setProperty('--header', `${top.offsetHeight}px`);
+  set();
+  if (top && typeof ResizeObserver === 'function') new ResizeObserver(set).observe(top);
+}
 // Boot: no popups. The inline gate asks for whatever is missing.
 setupFilters();
 setupSort();
@@ -3280,4 +3369,4 @@ navigator.serviceWorker?.addEventListener('message', (e) => {
   show('ask');
   if (e.data.conv && convs.some((x) => x.id === e.data.conv)) openConv(e.data.conv);
 });
-import { initPwa } from './pwa'; initPwa(); // service worker, update + install banners, ?view= deep links
+import { initPwa } from './pwa'; initPwa({ busy: () => busyConvs.size > 0 || convs.some((c) => !!c.pending) }); // service worker, update + install banners, ?view= deep links
