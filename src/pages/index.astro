@@ -362,7 +362,7 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
         <button type="button" class="primary wide" id="gpsBtn"><Fragment set:html={icon('locate')} /> Use my current location</button>
         <div class="searchbar small">
           <Fragment set:html={icon('search', 'muted')} />
-          <input id="locQ" placeholder="Search a neighbourhood or city" />
+          <input id="locQ" placeholder="Neighbourhood or city" />
         </div>
         <ul id="locResults" class="picks"></ul>
       </form>

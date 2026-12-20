@@ -395,7 +395,16 @@ function dropFarResults() {
     map?.setView([loc.lat, loc.lon], 15);
     renderAll();
   }
-  if (movedNote) setStatus(`You moved: search again for places near ${loc.label}`);
+  if (movedNote) { if (lastQuery) offerSearchHere(); else setStatus(`You moved: search again for places near ${loc.label}`); }
+}
+/** After a location change: never re-run the last search by itself (it looked like the app relaunching); offer it as one tap. */
+function offerSearchHere() {
+  if (!lastQuery || !loc) return;
+  const s = $('status');
+  s.hidden = false;
+  s.className = 'status';
+  s.innerHTML = `${movedNote ? 'You moved. ' : ''}<button type="button" class="search-here" id="searchHere">Search “${esc(lastQuery)}” near ${esc(loc.label)}</button>`;
+  $('searchHere').onclick = () => search(lastQuery);
 }
 const nominatim = (path: string) => fetch(`https://nominatim.openstreetmap.org/${path}${path.includes('?') ? '&' : '?'}accept-language=en`).then((r) => r.json());
 function gps(): Promise<boolean> {
@@ -455,7 +464,7 @@ function searchLocationDebounced() {
       b.onclick = () => {
         setLoc({ lat: +x.lat, lon: +x.lon, cc: x.address?.country_code, label: parts.slice(0, 2).join(',').trim() });
         closeDialog('locDlg');
-        if (lastQuery) search(lastQuery);
+        offerSearchHere();
       };
       li.append(b);
       $('locResults').append(li);
@@ -2996,7 +3005,7 @@ $('locBtn').onclick = () => openDialog('locDlg');
 $('gpsBtn').onclick = async () => {
   if (await gps()) {
     closeDialog('locDlg');
-    if (lastQuery) search(lastQuery);
+    offerSearchHere();
   }
 };
 $('locQ').oninput = searchLocationDebounced;

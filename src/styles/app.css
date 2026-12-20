@@ -1309,3 +1309,11 @@ html, body { overscroll-behavior-y: none; }
 /* Sticky bars sit flush under the header (app.ts sets --header to its real height), so nothing peeks through a gap. */
 .sticky-tools { top: var(--header, calc(64px + env(safe-area-inset-top))); }
 .chat-top { top: var(--header, calc(64px + env(safe-area-inset-top))); padding-top: 10px; }
+
+.status .search-here { color: var(--brand, var(--accent)); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-align: left; }
+/* access-code gate: the OK button stayed outside the card on a 405 px phone */
+.callout .row { min-width: 0; }
+.callout .row input { width: auto; flex: 1 1 0; min-width: 0; }
+.callout .row button { flex: none; }
+/* location sheet search: the generic .sheet input rule drew a second box inside the search pill and clipped the placeholder */
+.sheet .searchbar input:not([type='checkbox']):not([type='range']) { border: 0; background: none; border-radius: 0; padding: 8px 0; width: auto; flex: 1; min-width: 0; text-overflow: ellipsis; }
