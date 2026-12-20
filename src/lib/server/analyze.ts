@@ -1,10 +1,10 @@
 import { chatJson, untrusted, UNTRUSTED_RULE, type Part } from './llm';
 import { modelFor } from './models';
-import { cached, hash, DAY } from './store';
-import { countryAt, countryByName, type Country } from '../countries';
-import { conflictsFor, hiddenFor, normalizeProfile, profileText, severeOnes, type Allergies, type Spice } from '../dishes';
+import { cached, peek, within, hash, MIN, HOUR, DAY } from './store';
+import { countryAt, countryByCode, countryByName, type Country } from '../countries';
+import { conflictsFor, hasProfile, hiddenFor, normalizeProfile, profileText, severeOnes, type Allergies, type Spice } from '../dishes';
 import { safeFetch, htmlToText, hasPrices, renderPage } from './web';
-import { placeDetails, placeReviews, trustSignals, xiaohongshu, closureSignals, scamSignals, scamReviews, hygieneSignals, redditPosts, withReddit, type PlaceDetails, type Review, type Trust, type Closure, type Scam, type Hygiene } from './places';
+import { placeDetails, placeReviews, parsePrice, trustSignals, xiaohongshu, closureSignals, scamSignals, scamReviews, hygieneSignals, redditPosts, withReddit, type PlaceDetails, type Review, type Trust, type Closure, type Scam, type Hygiene } from './places';
 
 export type Prefs = {
   diet: string[]; // e.g. ["no-pork", "no-alcohol", "vegetarian"]
@@ -87,42 +87,42 @@ async function webMenuJobs(link: string, country: Country): Promise<Part[][]> {
   return jobs;
 }
 
-/** One call per menu photo, in parallel (4 photos in one call took ~50 s; one photo takes ~10-15 s), plus the restaurant's own menu link. */
+/** Google's own text menu as menu items, no AI (fallback while the photos are still being read). */
+function googleTextMenu(d: PlaceDetails, country: Country): Menu & { cost: number } {
+  const items = d.menuItems.slice(0, 150).map((i): MenuItem => ({ name: i.title, price: Number(String(i.price ?? '').replace(/[^\d.]/g, '')) || null, section: i.section, tags: [] }));
+  return { currency: country.currency, items, priceNotes: '', source: items.length ? 'text' : 'none', link: d.menuLink ?? d.website ?? null, cost: 0 };
+}
+
+/** One call per menu photo, in parallel (4 photos in one call took ~50 s; one photo takes ~10-15 s), plus the restaurant's own menu link.
+ * The photos start at once; the website (fetch, then maybe a real browser) runs alongside, capped at 30 s. */
 async function readMenu(d: PlaceDetails, country: Country): Promise<Menu & { cost: number }> {
   // Google often has 10-20 menu pages; the sets/platters page is rarely in the first 5.
   const imgs = d.menuImages.slice(0, 12);
   const link = d.menuLink ?? d.website ?? null;
   const textItems = d.menuItems.slice(0, 150).map((i) => `${i.section ? `[${i.section}] ` : ''}${i.title}${i.price ? ` — ${i.price}` : ''}${i.description ? `: ${i.description}` : ''}`);
-  const webJobs = link
-    ? await webMenuJobs(link, country).catch((e) => {
-        console.warn('web menu failed', link, e?.message ?? e);
-        return [] as Part[][];
-      })
-    : [];
-  if (!imgs.length && !textItems.length && !webJobs.length) return { currency: country.currency, items: [], priceNotes: '', source: 'none', link, cost: 0 };
-
-  const jobs: Part[][] = [
-    ...webJobs,
-    ...imgs.map((url): Part[] => [
-      { type: 'image_url', image_url: { url } },
-      { type: 'text', text: menuPrompt(country, 'This photo is a menu page posted on Google Maps.') },
-    ]),
-  ];
+  const read = (content: Part[]) =>
+    chatJson<any>({ ...modelFor('menuReader'), task: 'menu-reader', maxTokens: 5000, timeoutMs: 40_000, messages: [{ role: 'system', content: UNTRUSTED_RULE }, { role: 'user', content }] });
+  const photoJobs: Part[][] = imgs.map((url): Part[] => [
+    { type: 'image_url', image_url: { url } },
+    { type: 'text', text: menuPrompt(country, 'This photo is a menu page posted on Google Maps.') },
+  ]);
   // Google's text menu (usually no prices) is only worth a call when photos are missing or few.
   if (textItems.length && imgs.length < 2) {
-    jobs.push([{ type: 'text', text: `${menuPrompt(country, 'This is the menu text Google Maps shows.')}\n${untrusted('google-menu-text', textItems.join('\n'))}` }]);
+    photoJobs.push([{ type: 'text', text: `${menuPrompt(country, 'This is the menu text Google Maps shows.')}\n${untrusted('google-menu-text', textItems.join('\n'))}` }]);
   }
-  const results = await Promise.allSettled(
-    jobs.map((content) =>
-      chatJson<any>({
-        ...modelFor('menuReader'),
-        task: 'menu-reader',
-        maxTokens: 5000,
-        timeoutMs: 75_000,
-        messages: [{ role: 'system', content: UNTRUSTED_RULE }, { role: 'user', content }],
-      }),
-    ),
-  );
+  const photoRuns = Promise.allSettled(photoJobs.map(read));
+  const webJobs = link
+    ? await within(
+        webMenuJobs(link, country).catch((e) => {
+          console.warn('web menu failed', link, e?.message ?? e);
+          return [] as Part[][];
+        }),
+        30_000,
+        [] as Part[][],
+      )
+    : [];
+  if (!photoJobs.length && !webJobs.length) return { currency: country.currency, items: [], priceNotes: '', source: 'none', link, cost: 0 };
+  const results = [...(await Promise.allSettled(webJobs.map(read))), ...(await photoRuns)];
 
   const byName = new Map<string, MenuItem>();
   const notes = new Set<string>();
@@ -280,43 +280,85 @@ export type Analysis = {
   menu: Menu;
   costUsd: number;
   generatedAt: string;
+  // Speed: one deep analysis per place is shared by every user and focus (see analyzePlace). Missing in older cached analyses.
+  partial?: boolean; // quick check: the deep check did not finish in the time budget (it keeps running into the cache)
+  missing?: string[]; // what this result could not include yet (menu photos still being read, AI verdict, …)
+  profile?: string; // the diet profile the AI diet block was written for; other profiles get a re-filter without AI
+  cc?: string;
+  google?: { rating: number | null; reviews: number; price: string | null; openState: string; hours: Record<string, string> | null; checkedAt: string };
+  focus?: string;
 };
 
-export async function analyzePlace(placeId: string, prefs: Prefs, query = ''): Promise<Analysis> {
-  const prof = normalizeProfile(prefs);
-  const key = hash([placeId, prof.diet.slice().sort(), Object.entries(prof.allergies).sort(), prof.spice, prefs.notes ?? '', !!prefs.chinese, query.trim().toLowerCase()]);
-  return cached('analysis2', key, 5 * DAY, () => runAnalysis(placeId, prefs, query));
+/** Open-now and opening hours are refreshed after this; the rest of a deep analysis lives a day. */
+const HOURS_TTL = 6 * HOUR;
+const ANALYSIS_TTL = DAY;
+/** In the (background) deep check: wait this long for the menu photos, then analyse without them. A slower read still lands in the menu cache. */
+const MENU_WAIT_MS = 25_000;
+
+const profileKey = (prefs: Prefs) => {
+  const p = normalizeProfile(prefs);
+  return hash([p.diet.slice().sort(), Object.entries(p.allergies).sort(), p.spice, prefs.notes ?? '']);
+};
+
+/**
+ * One deep analysis per place per 24 h (menu photos, reviews, Reddit, analyst model), shared by every user and focus;
+ * the caller's diet profile and focus are applied on top without AI (personalize).
+ * budgetMs (the chat agent): a slow deep check never blocks. When the budget runs out we return a quick check from what is
+ * already in (Google card, reviews, cached or Google-text menu) marked partial + missing; the deep check keeps running into the cache.
+ */
+export async function analyzePlace(placeId: string, prefs: Prefs, query = '', opts: { budgetMs?: number } = {}): Promise<Analysis> {
+  const t0 = Date.now();
+  // A deep check that had to go without the menu photos is redone as soon as the menu read lands in its cache.
+  const prev = await peek<Analysis>('analysis3', placeId, ANALYSIS_TTL);
+  const menuLanded = !!prev?.v.missing?.some((m) => m.includes('still being read')) && !!(await peek('menu3', placeId, 14 * DAY));
+  const full = cached('analysis3', placeId, menuLanded ? 0 : ANALYSIS_TTL, () => runAnalysis(placeId, prefs), { ttlFor: (a) => (a.missing?.length ? 15 * MIN : ANALYSIS_TTL) });
+  if (!opts.budgetMs) return personalize(await full, prefs, query);
+  const done = await within(full, opts.budgetMs - 1_200, null);
+  if (done) return personalize(done, prefs, query, t0 + opts.budgetMs);
+  return quickCheck(placeId, prefs, query, t0 + opts.budgetMs);
 }
 
-async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promise<Analysis> {
-  const dietQuery = prefs.diet.includes('no-pork') ? 'pork' : prefs.diet.includes('vegetarian') ? 'vegetarian' : '';
-  // Reviews only need the id: start them while the details/menu call runs.
-  const recentP = placeReviews(placeId, { sort: 'newestFirst', num: 50 }).catch(() => [] as Review[]);
-  const dietP = dietQuery ? placeReviews(placeId, { query: dietQuery }).catch(() => [] as Review[]) : Promise.resolve([] as Review[]);
-  const d = await placeDetails(placeId);
+/** Within the time budget, from what is already fetched or cached: no AI. */
+async function quickCheck(placeId: string, prefs: Prefs, query: string, deadline: number): Promise<Analysis> {
+  const left = () => Math.max(800, deadline - Date.now());
+  // An older deep check is still a good answer while the fresh one runs.
+  const stale = await peek<Analysis>('analysis3', placeId);
+  if (stale) {
+    const a = await personalize(stale.v, prefs, query, deadline);
+    return { ...a, missing: [...(a.missing ?? []), `fresh re-check (this deep check is ${stale.age < HOUR ? `${Math.max(1, Math.round(stale.age / MIN))} min` : `${Math.round(stale.age / HOUR)} h`} old; a new one is running)`] };
+  }
+  const d = (await within(placeDetails(placeId, HOURS_TTL), left(), null)) ?? (await peek<PlaceDetails>('details2', placeId))?.v;
+  if (!d) throw new Error('Google is slow to answer for this place right now (the check keeps running in the background): call analyze_place again in ~30 s, or answer without it');
   const country = guessCountry(d);
-
-  const scamP = scamReviews(placeId);
-  // Reddit is a bonus too: wait at most 9 s; a slow digest still lands in the cache for next time.
-  const redditP = Promise.race([cached('reddit-digest', placeId, 14 * DAY, () => redditDigest(d.name, d.address, country)).catch(() => null), new Promise<null>((ok) => setTimeout(() => ok(null), 9_000))]);
-  const [recent, dietReviews, menu, zh, scammy, rd] = await Promise.all([
-    recentP,
-    dietP,
-    // 'menu3': + restaurant's own menu link and up to 12 Google photos ('menu2' read only 5 photos)
-    cached('menu3', placeId, 14 * DAY, () => readMenu(d, country)).catch((e) => {
-      console.warn('menu reader failed', e);
-      return { currency: country.currency, items: [], priceNotes: '', source: 'none' as const, link: d.menuLink ?? d.website ?? null, cost: 0 };
-    }),
-    // Chinese travellers are a bonus: wait at most 9 s. A slow digest keeps running and lands in the cache for next time.
-    prefs.chinese
-      ? Promise.race([cached('zh', placeId, 14 * DAY, () => chineseDigest(d.name, country)).catch(() => null), new Promise<null>((ok) => setTimeout(() => ok(null), 9_000))])
-      : Promise.resolve(null),
-    scamP,
-    redditP,
+  const [recent, scammy, menuHit] = await Promise.all([
+    within(placeReviews(placeId, { sort: 'newestFirst', num: 50 }), left(), [] as Review[]),
+    within(scamReviews(placeId), left(), [] as Review[]),
+    peek<Menu & { cost: number }>('menu3', placeId),
   ]);
+  const missing = ['AI verdict, must-order dishes and cost estimate (deep check still running: call analyze_place again in ~30-60 s)'];
+  if (!menuHit) missing.push(d.menuItems.length ? 'menu photo prices (still being read; Google text menu only)' : 'menu prices (still being read)');
+  if (!recent.length) missing.push('recent reviews (provider slow)');
+  const a = assemble({ placeId, d, country, prefs, recent, dietReviews: [], scammy, menu: menuHit?.v ?? googleTextMenu(d, country), zh: null, rd: null }, null, 0, missing);
+  return personalize({ ...a, partial: true }, prefs, query, deadline);
+}
 
+type Inputs = {
+  placeId: string;
+  d: PlaceDetails;
+  country: Country;
+  prefs: Prefs;
+  recent: Review[];
+  dietReviews: Review[];
+  scammy: Review[];
+  menu: Menu & { cost?: number };
+  zh: (ChineseDigest & { cost: number }) | null;
+  rd: (RedditDigest & { cost: number }) | null;
+};
+
+/** Server-computed facts (deterministic: the model only gets them as facts, it never decides them). */
+function facts(x: Inputs) {
+  const { d, recent, dietReviews, scammy, menu, rd } = x;
   const trust = withReddit(trustSignals(d, recent), rd);
-  // Server-computed, deterministic: the model only gets them as facts, it never decides them.
   const closure = closureSignals(d, recent);
   const scam = scamSignals([...recent, ...dietReviews, ...scammy]);
   const hygiene = hygieneSignals([...recent, ...dietReviews], d);
@@ -326,16 +368,45 @@ async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promis
   if (scam.level !== 'none') serverFlags.push(`Scam reports: ${scam.count} of ${scam.total} reviews from the last 2 years report ${scam.kinds.slice(0, 3).join(', ')}`);
   const spendFromReviews = recent.map((r) => r.pricePerPerson).filter(Boolean) as string[];
   // Hidden allergens: the local dish table adds 'likely' tags the menu photo doesn't show (no AI, applied on every run).
-  const prof = normalizeProfile(prefs);
   const menuItems: MenuItem[] = menu.items.map((i) => {
     const tags = i.tags.filter((t) => TAG_OK.has(t));
     const likely = [...new Set([...(i.likely ?? []), ...hiddenFor(i.name).tags])].filter((t) => TAG_OK.has(t) && !tags.includes(t));
     return { ...i, tags, likely };
   });
-  const clash = (name: string) => {
-    const it = menuItems.find((x) => x.name.toLowerCase().trim() === name.toLowerCase().trim());
-    return it ? conflictsFor(prof, it.tags, it.likely) : conflictsFor(prof, [], hiddenFor(name).tags);
-  };
+  return { trust, closure, scam, hygiene, serverFlags, spendFromReviews, menuItems };
+}
+
+async function runAnalysis(placeId: string, prefs: Prefs): Promise<Analysis> {
+  const dietQuery = prefs.diet.includes('no-pork') ? 'pork' : prefs.diet.includes('vegetarian') ? 'vegetarian' : '';
+  // Reviews only need the id: start them while the details call runs.
+  const recentP = placeReviews(placeId, { sort: 'newestFirst', num: 50 }).catch(() => [] as Review[]);
+  const dietP = dietQuery ? placeReviews(placeId, { query: dietQuery }).catch(() => [] as Review[]) : Promise.resolve([] as Review[]);
+  const scamP = scamReviews(placeId).catch(() => [] as Review[]);
+  const d = await placeDetails(placeId, HOURS_TTL);
+  const country = guessCountry(d);
+  const missing: string[] = [];
+
+  // Bonuses wait at most 9 s; a slow digest keeps running and lands in the cache for next time.
+  const redditP = within(cached('reddit-digest', placeId, 14 * DAY, () => redditDigest(d.name, d.address, country)), 9_000, null);
+  const zhP = prefs.chinese ? within(cached('zh', placeId, 14 * DAY, () => chineseDigest(d.name, country)), 9_000, null) : Promise.resolve(null);
+  // 'menu3': restaurant's own menu link + up to 12 Google photos. Wait MENU_WAIT_MS at most; a slower read still lands in the cache.
+  const menuP = within(
+    // A menu read without Google's menu photos (backup card) or with nothing in it is retried within the hour.
+    cached('menu3', placeId, 14 * DAY, () => readMenu(d, country), { ttlFor: (m) => (d.backup || !m.items.length ? HOUR : 14 * DAY) }).catch((e) => {
+      console.warn('menu reader failed', e);
+      return 'failed' as const;
+    }),
+    MENU_WAIT_MS,
+    'slow' as const,
+  );
+  const [recent, dietReviews, menuRead, zh, scammy, rd] = await Promise.all([recentP, dietP, menuP, zhP, scamP, redditP]);
+  if (menuRead === 'slow') missing.push('menu photo prices (still being read: ask again in a minute)');
+  else if (d.backup) missing.push('menu photos (Google was slow: backup data source, retried soon)');
+  const menu = typeof menuRead === 'string' ? googleTextMenu(d, country) : menuRead;
+  const x: Inputs = { placeId, d, country, prefs, recent, dietReviews, scammy, menu, zh, rd };
+  const { trust, closure, scam, hygiene, spendFromReviews, menuItems } = facts(x);
+
+  const prof = normalizeProfile(prefs);
   const conflictLines = menuItems
     .map((i) => ({ i, c: conflictsFor(prof, i.tags, i.likely) }))
     .filter(({ c }) => c.contains.length || c.likely.length)
@@ -347,10 +418,12 @@ async function runAnalysis(placeId: string, prefs: Prefs, query: string): Promis
     (r) => `${r.rating}★ (${r.reviewerReviews} reviews${r.localGuide ? ', local guide' : ''}${r.pricePerPerson ? `, paid ${r.pricePerPerson}/person` : ''}) ${r.text}`,
   );
 
-  const { data, cost } = await chatJson<any>({
+  // The analysis is shared by every focus: the analyst judges "a good meal"; the caller's focus is matched against the menu later (no AI).
+  const ai = await chatJson<any>({
     ...modelFor('analyst'),
     task: 'analyst',
-    maxTokens: 6000,
+    maxTokens: 4000,
+    timeoutMs: 30_000,
     messages: [
       {
         role: 'system',
@@ -375,47 +448,68 @@ ${rd ? `Reddit (${rd.mentions} threads: ${rd.positive} positive, ${rd.negative} 
 Traveller: ${profileText(prof)}; notes = ${JSON.stringify(prefs.notes ?? '')}; party size ${prefs.partySize ?? 2}.
 Server-computed conflicts with their profile (menu tags + usual local recipes; "likely" = not stated on the menu): ${conflictLines.length ? `\n${conflictLines.join('\n')}` : 'none found'}
 Allergy rules: name hidden ingredients only from the menu tags and the conflict list above (they are estimates: say "usually" / "likely"), never invent others. "safe" must not include any dish above, nor any dish that usually contains their allergens (fish sauce, shrimp paste, oyster sauce, peanut garnish and lard hide in many Thai/Vietnamese dishes). ${severe.length ? `They have a SEVERE ${severe.map((a) => a.label.toLowerCase()).join(' / ')} allergy: no dish is guaranteed trace-free (shared woks, oil, garnish); list only lower-risk dishes in "safe" and say in the note to show the cook their allergy card.` : ''}
-What they are looking for right now: ${JSON.stringify(query || 'a good meal')}
+What they are looking for right now: a good meal
 
 Return JSON:
 {"verdict": "must-go"|"good"|"ok"|"skip",
  "headline": "one honest sentence",
  "cost": {"low": number, "typical": number, "high": number, "includes_extras": boolean, "extras_note": string, "typical_order": [{"name": string, "price": number|null}]},
-   // per person in ${menu.currency}, for a normal meal matching what they look for (main + drink). INCLUDE service charge/VAT if the menu says prices exclude them, and set includes_extras=true.
+   // per person in ${menu.currency}, for a normal meal (main + drink). INCLUDE service charge/VAT if the menu says prices exclude them, and set includes_extras=true.
  "diet": {"fits": "yes"|"partly"|"no"|"unknown", "note": string, "safe": [{"name","price"}], "avoid": [string]},
    // safe = dishes that respect ALL diet rules and allergies; avoid = tempting dishes that break them (hidden pork, peanuts, fish sauce etc.)
- "match": {"score": 0-100, "note": string, "items": [{"name","price"}]},  // how well it fits what they look for
+ "match": {"score": 0-100, "note": string, "items": [{"name","price"}]},  // how good a meal here is overall
  "must_order": [{"name","price","why"}],  // max 4, backed by reviews, respecting the diet
  "trust_note": "one sentence on whether the rating looks genuine",
  "red_flags": [string], "good_to_know": [string]}  // e.g. cash only, queues, tourist prices, closes early`,
       },
     ],
+  }).catch((e) => {
+    console.warn('analyst failed', e?.message ?? e);
+    missing.push('AI verdict (analyst model failed; facts below are server-computed)');
+    return null;
   });
+  return assemble(x, ai?.data ?? null, ai?.cost ?? 0, missing);
+}
 
+/** The Analysis from the inputs and the analyst's JSON (null = no AI: deterministic quick check). */
+function assemble(x: Inputs, data: any | null, aiCost: number, missing: string[]): Analysis {
+  const { placeId, d, country, prefs, recent, menu, zh, rd } = x;
+  const { trust, closure, scam, hygiene, serverFlags, spendFromReviews, menuItems } = facts(x);
+  const prof = normalizeProfile(prefs);
+  const severe = severeOnes(prof);
   const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : 0);
   const priced = (a: any): Priced[] => (Array.isArray(a) ? a.slice(0, 8).map((x) => ({ name: String(x?.name ?? x), price: typeof x?.price === 'number' ? x.price : null })) : []);
-
+  const [bandLo, bandHi] = parsePrice(d.price);
+  const priceCount = menuItems.filter((i) => i.price != null).length;
+  const ai = data ?? {
+    verdict: 'ok',
+    headline: `Quick check only: ${d.rating ?? '?'}★ from ${d.reviews} reviews, ${priceCount ? `${priceCount} menu prices read` : 'no menu prices read yet'}.`,
+    // Without the analyst, the only per-person figure is Google's band: labelled as such.
+    cost: bandLo != null ? { low: bandLo, typical: Math.round((bandLo + (bandHi ?? bandLo)) / 2), high: bandHi ?? bandLo, includes_extras: false, extras_note: `Google price band only (${d.price}), not checked on the menu` } : { extras_note: 'Not estimated yet' },
+    match: { score: 50, note: '' },
+    trust_note: '',
+  };
   return {
     placeId,
     name: d.name,
     currency: menu.currency,
-    verdict: ['must-go', 'good', 'ok', 'skip'].includes(data.verdict) ? data.verdict : 'ok',
-    headline: String(data.headline ?? ''),
+    verdict: ['must-go', 'good', 'ok', 'skip'].includes(ai.verdict) ? ai.verdict : 'ok',
+    headline: String(ai.headline ?? ''),
     cost: {
-      low: num(data.cost?.low),
-      typical: num(data.cost?.typical),
-      high: num(data.cost?.high),
-      includesExtras: !!data.cost?.includes_extras,
-      extrasNote: String(data.cost?.extras_note ?? menu.priceNotes ?? ''),
-      typicalOrder: priced(data.cost?.typical_order),
+      low: num(ai.cost?.low),
+      typical: num(ai.cost?.typical),
+      high: num(ai.cost?.high),
+      includesExtras: !!ai.cost?.includes_extras,
+      extrasNote: String(ai.cost?.extras_note ?? menu.priceNotes ?? ''),
+      typicalOrder: priced(ai.cost?.typical_order),
     },
     reportedSpend: { distribution: d.priceDistribution, fromReviews: spendFromReviews.slice(0, 10) },
-    diet: dietOut(data.diet, priced, clash, prof, severe, country),
-    match: { score: Math.max(0, Math.min(100, num(data.match?.score))), note: String(data.match?.note ?? ''), items: priced(data.match?.items) },
-    mustOrder: Array.isArray(data.must_order) ? data.must_order.slice(0, 4).map((x: any) => ({ name: String(x.name), price: typeof x.price === 'number' ? x.price : null, why: String(x.why ?? '') })) : [],
-    trust: { ...trust, note: String(data.trust_note ?? '') },
-    redFlags: [...serverFlags, ...(Array.isArray(data.red_flags) ? data.red_flags.map(String).slice(0, 6) : [])],
-    goodToKnow: Array.isArray(data.good_to_know) ? data.good_to_know.map(String).slice(0, 6) : [],
+    diet: data ? dietOut(ai.diet, priced, clashIn(menuItems, prof), prof, severe, country) : dietFromMenu(menuItems, prof, country),
+    match: { score: Math.max(0, Math.min(100, num(ai.match?.score))), note: String(ai.match?.note ?? ''), items: priced(ai.match?.items) },
+    mustOrder: Array.isArray(ai.must_order) ? ai.must_order.slice(0, 4).map((x: any) => ({ name: String(x.name), price: typeof x.price === 'number' ? x.price : null, why: String(x.why ?? '') })) : [],
+    trust: { ...trust, note: String(ai.trust_note ?? '') },
+    redFlags: [...serverFlags, ...(Array.isArray(ai.red_flags) ? ai.red_flags.map(String).slice(0, 6) : [])],
+    goodToKnow: Array.isArray(ai.good_to_know) ? ai.good_to_know.map(String).slice(0, 6) : [],
     closure,
     scam,
     hygiene,
@@ -423,9 +517,84 @@ Return JSON:
     reddit: rd ? { summary: rd.summary, mentions: rd.mentions, positive: rd.positive, negative: rd.negative, dishes: rd.dishes, warnings: rd.warnings, threads: rd.threads } : null,
     photos: { visitors: recent.flatMap((r) => r.photos).slice(0, 12), place: d.photos.slice(0, 8) },
     menu: { currency: menu.currency, items: menuItems, priceNotes: menu.priceNotes, source: menu.source, link: menu.link ?? d.menuLink ?? d.website ?? null },
-    costUsd: +(cost + (menu.cost ?? 0) + (zh?.cost ?? 0) + (rd?.cost ?? 0)).toFixed(4),
+    costUsd: +(aiCost + (menu.cost ?? 0) + (zh?.cost ?? 0) + (rd?.cost ?? 0)).toFixed(4),
     generatedAt: new Date().toISOString(),
+    missing: missing.length ? missing : undefined,
+    profile: data ? profileKey(prefs) : undefined,
+    cc: country.code,
+    google: googleCard(d),
   };
+}
+
+const googleCard = (d: PlaceDetails): NonNullable<Analysis['google']> => ({ rating: d.rating, reviews: d.reviews, price: d.price, openState: d.openState, hours: d.hours, checkedAt: new Date().toISOString() });
+
+const clashIn = (items: MenuItem[], prof: ReturnType<typeof normalizeProfile>) => (name: string) => {
+  const it = items.find((x) => x.name.toLowerCase().trim() === name.toLowerCase().trim());
+  return it ? conflictsFor(prof, it.tags, it.likely) : conflictsFor(prof, [], hiddenFor(name).tags);
+};
+
+/**
+ * The cached deep check, fitted to this caller without AI: their diet profile (re-filtered from the menu tags when it is
+ * not the profile the analyst wrote for), their focus (matched against the menu), and open-now / hours refreshed after 6 h.
+ */
+async function personalize(a: Analysis, prefs: Prefs, query: string, deadline = Date.now() + 3_000): Promise<Analysis> {
+  const prof = normalizeProfile(prefs);
+  const country = countryByCode(a.cc) ?? countryAt(13.75, 100.5);
+  const out: Analysis = { ...a, focus: query || undefined };
+  if (!a.google || Date.now() - Date.parse(a.google.checkedAt) > HOURS_TTL) {
+    const d = await within(placeDetails(a.placeId, HOURS_TTL), Math.min(3_000, deadline - Date.now()), null);
+    if (d) {
+      out.google = googleCard(d);
+      const recent = await within(placeReviews(a.placeId, { sort: 'newestFirst', num: 50 }), 1_500, null);
+      if (recent?.length) out.closure = closureSignals(d, recent);
+    }
+  }
+  if (a.profile !== profileKey(prefs)) {
+    const clash = clashIn(a.menu.items, prof);
+    const ok = (p: Priced) => { const c = clash(p.name); return !c.contains.length && !c.likely.length; };
+    out.diet = dietFromMenu(a.menu.items, prof, country);
+    out.mustOrder = a.mustOrder.filter(ok);
+    out.match = { ...a.match, note: '', items: a.match.items.filter(ok) }; // the analyst's note was written for another profile
+  }
+  if (!prefs.chinese) out.chinese = null;
+  if (query) out.match = focusMatch(out.menu.items, query, out.match, prof);
+  return out;
+}
+
+const STOP = new Set(
+  'price prices cost costs person people pax per menu menus open now today hours hour service vat tax taxes included including include typical typically average real actual exact find check what which with without and the for from does they their there this that have any many much how are its dish dishes food meal eat good best cheap affordable review reviews rating google whether also only other others whats where when want need recommend recommended specific concrete platos precio precios carta persona por para con sin los las del una que hay comida ahora abierto cuál cual qué esta este como más mas medio incluido incluyendo servicio impuestos recargos reseñas'.split(' '),
+);
+const fold = (s: string) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+/** The caller's focus ("pad thai", "buffet price", "vegan") against the menu that was read: no AI, so any focus reuses the cached analysis. */
+function focusMatch(items: MenuItem[], query: string, base: Analysis['match'], prof: ReturnType<typeof normalizeProfile>): Analysis['match'] {
+  const words = [...new Set(fold(query).split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3 && !STOP.has(w)))];
+  if (!words.length || !items.length) return base;
+  // Items hitting more of the focus words first, then priced ones.
+  const hits = items
+    .map((i) => { const t = fold(`${i.name} ${i.section ?? ''} ${i.tags.join(' ')}`); return { i, n: words.filter((w) => t.includes(w)).length }; })
+    .filter((x) => x.n && !conflictsFor(prof, x.i.tags, x.i.likely).contains.length)
+    .sort((x, y) => y.n - x.n || (x.i.price == null ? 1 : 0) - (y.i.price == null ? 1 : 0))
+    .map((x) => x.i);
+  return hits.length
+    ? { score: Math.max(base.score, Math.min(90, 55 + 3 * hits.length)), note: `${hits.length} menu item(s) match "${query.slice(0, 60)}". ${base.note}`.trim(), items: hits.slice(0, 8).map((i) => ({ name: i.name, price: i.price })) }
+    : { score: Math.min(base.score, 40), note: `None of the ${items.length} menu items read mentions ${words.slice(0, 4).join('/')}: try place_reviews or the menu link. ${base.note}`.trim(), items: base.items };
+}
+
+/** Diet block from the menu tags + usual recipes alone (no AI): used for profiles the analyst did not write for, and in quick checks. */
+function dietFromMenu(items: MenuItem[], prof: ReturnType<typeof normalizeProfile>, country: Country): Analysis['diet'] {
+  const rows = items.map((i) => ({ i, c: conflictsFor(prof, i.tags, i.likely) }));
+  const avoid = rows.filter((r) => r.c.contains.length || r.c.likely.length).map((r) => r.i.name);
+  const safe = rows.filter((r) => !r.c.contains.length && !r.c.likely.length).sort((x, y) => (x.i.price == null ? 1 : 0) - (y.i.price == null ? 1 : 0)).map((r) => ({ name: r.i.name, price: r.i.price }));
+  const rules = hasProfile(prof);
+  const fits = !items.length ? 'unknown' : !rules ? 'yes' : safe.length ? 'partly' : 'no';
+  const note = !items.length
+    ? 'No menu read yet: ask the staff.'
+    : !rules
+      ? 'No diet rules set.'
+      : `From the menu tags and usual local recipes only (not reviewed by the AI analyst): ${safe.length} of ${items.length} dishes show no conflict, ${avoid.length} likely clash. Ask the staff to confirm.`;
+  const priced = (arr: any): Priced[] => (Array.isArray(arr) ? arr.slice(0, 12).map((x: any) => ({ name: String(x?.name ?? x), price: typeof x?.price === 'number' ? x.price : null })) : []);
+  return dietOut({ fits, note, safe: safe.slice(0, 12), avoid: avoid.slice(0, 10) }, priced, clashIn(items, prof), prof, severeOnes(prof), country);
 }
 
 /** The analyst's diet block, made deterministic where it matters: dishes that clash with the profile never stay "safe". */

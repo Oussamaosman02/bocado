@@ -1,6 +1,6 @@
 import { monidRun } from './monid';
 import { firstGood, tregCall, fromSerperPlace, toLiteReview } from './backfill';
-import { cached, hash, HOUR, DAY, putFile, getFile } from './store';
+import { cached, hash, within, MIN, HOUR, DAY, putFile, getFile } from './store';
 import { chatJson } from './llm';
 import { modelFor } from './models';
 import { countryAt, countryByCode, type Country } from '../countries';
@@ -174,7 +174,8 @@ async function mapsSearch(q: string, lat: number, lon: number, hl: string, openN
     return list.length ? list : out?.place_results ? [fromPlaceResult(out.place_results)] : [];
   };
   const nonEmpty = (v: any[]) => v.length > 0;
-  return cached<any[]>('search', hash(qp), 6 * HOUR, () =>
+  // Open-now lists go stale fast; the rest is good for hours.
+  return cached<any[]>('search', hash(qp), openNow ? 30 * MIN : 6 * HOUR, () =>
     firstGood<any[]>(
       'search',
       [
@@ -197,7 +198,8 @@ async function mapsSearch(q: string, lat: number, lon: number, hl: string, openN
           },
         },
       ],
-      9_000,
+      // litescrape answers in 3-10 s; after 4 s Serper (~1-2 s, $0.003) races in.
+      4_000,
     ),
   ).then((rows) => rows.map(markClosedRow));
 }
@@ -234,26 +236,36 @@ export async function resolveCountry(lat: number, lon: number, cc?: string): Pro
 
 export type SearchParams = { q: string; lat: number; lon: number; openNow?: boolean; multilingual?: boolean; cc?: string; maxKm?: number };
 
+/** ~330 m grid: nearby users (and the same user moving a little) share one cached search. */
+const cell = (x: number) => +(Math.round(x / 0.003) * 0.003).toFixed(3);
+const SEARCH_TTL = 30 * MIN;
+
 export async function searchPlaces(p: SearchParams) {
   const country = await resolveCountry(p.lat, p.lon, p.cc);
-  const langs: { tag: string; q: string; hl: string }[] = [{ tag: 'en', q: p.q, hl: 'en' }];
-  // The English search starts right away; local + Chinese searches follow as soon as the translation is back.
-  const first = mapsSearch(p.q, p.lat, p.lon, 'en', !!p.openNow);
-  if (p.multilingual !== false) {
-    try {
-      const t = await translateQuery(p.q, country);
-      if (country.lang !== 'en' && t.local) langs.push({ tag: 'local', q: t.local, hl: country.lang });
-      if (t.zh && !country.lang.startsWith('zh')) langs.push({ tag: 'zh', q: t.zh, hl: 'zh-CN' });
-    } catch (e) {
-      console.warn('translate failed', e);
+  const clat = cell(p.lat);
+  const clon = cell(p.lon);
+  // The whole multilingual search is cached per (query, ~300 m cell, open now) for 30 min; distances are recomputed for the caller below.
+  const key = hash([p.q.trim().toLowerCase().replace(/\s+/g, ' '), clat, clon, !!p.openNow, p.multilingual !== false, country.code]);
+  const { langs, rows } = await cached('places-search', key, SEARCH_TTL, async () => {
+    const langs: { tag: string; q: string; hl: string }[] = [{ tag: 'en', q: p.q, hl: 'en' }];
+    // The English search starts right away; local + Chinese searches follow as soon as the translation is back (max 4 s; a slow one still lands in its cache).
+    const first = mapsSearch(p.q, clat, clon, 'en', !!p.openNow);
+    if (p.multilingual !== false) {
+      const t = await within(translateQuery(p.q, country), 4_000, null);
+      if (t && country.lang !== 'en' && t.local) langs.push({ tag: 'local', q: t.local, hl: country.lang });
+      if (t?.zh && !country.lang.startsWith('zh')) langs.push({ tag: 'zh', q: t.zh, hl: 'zh-CN' });
     }
-  }
-  const runs = await Promise.allSettled(langs.map((l, i) => (i === 0 ? first : mapsSearch(l.q, p.lat, p.lon, l.hl, !!p.openNow))));
+    const runs = await Promise.allSettled(langs.map((l, i) => (i === 0 ? first : mapsSearch(l.q, clat, clon, l.hl, !!p.openNow))));
+    if (runs.every((r) => r.status === 'rejected')) throw (runs[0] as PromiseRejectedResult).reason;
+    return { langs, rows: runs.map((r) => (r.status === 'fulfilled' ? r.value : [])) };
+  }).catch((e) => {
+    console.warn('search failed', e?.message ?? e);
+    return { langs: [{ tag: 'en', q: p.q, hl: 'en' }], rows: [] as any[][] };
+  });
 
   const byId = new Map<string, Place>();
-  runs.forEach((r, i) => {
-    if (r.status !== 'fulfilled') return;
-    for (const x of r.value) {
+  rows.forEach((list, i) => {
+    for (const x of list) {
       if (!x.place_id || x.permanently_closed) continue;
       const existing = byId.get(x.place_id);
       if (existing) {
@@ -416,12 +428,14 @@ export type PlaceDetails = {
   highlights: string[];
   busy: { now: string | null; spend: string | null; today: { time: string; score: number }[] } | null;
   closed?: 'permanent' | 'temporary' | null; // Google's own closed flag (missing in older cache entries)
+  backup?: boolean; // served by a backup source: no menu photos / text menu (cached briefly, so the full card is fetched again soon)
 };
 
 const bigImg = (u: string) => u.replace(/=(s0|w\d+-h\d+[^=]*|n-k-no)$/, '=w1200');
 
-export async function placeDetails(placeId: string): Promise<PlaceDetails> {
-  return cached('details2', placeId, 3 * DAY, async () => {
+/** maxAgeMs: callers that show open-now / hours pass 6 h; the rest accept up to 3 days. */
+export async function placeDetails(placeId: string, maxAgeMs = 3 * DAY): Promise<PlaceDetails> {
+  return cached('details2', placeId, maxAgeMs, async () => {
     const o = await firstGood<any>(
       'details',
       [
@@ -433,7 +447,7 @@ export async function placeDetails(placeId: string): Promise<PlaceDetails> {
           run: async () => {
             const r = await monidRun<any>('serpapi', '/google/maps', { queryParams: { place_id: placeId, hl: 'en' } }, { maxCost: 0.02, timeoutMs: 20_000, attempts: 1 });
             const pr = r?.place_results;
-            return { place: pr ? { ...pr, hours: pr.hours ?? pr.operating_hours, images: pr.images ?? (pr.thumbnail ? [{ image: pr.thumbnail }] : []) } : null, menu: pr?.menu?.link ? { link: pr.menu.link } : {} };
+            return { backup: true, place: pr ? { ...pr, hours: pr.hours ?? pr.operating_hours, images: pr.images ?? (pr.thumbnail ? [{ image: pr.thumbnail }] : []) } : null, menu: pr?.menu?.link ? { link: pr.menu.link } : {} };
           },
         },
         // Serper through treg: basic card only (name, rating, hours, phone).
@@ -445,11 +459,12 @@ export async function placeDetails(placeId: string): Promise<PlaceDetails> {
             const x = r.places?.[0];
             if (!x) return null;
             const row = fromSerperPlace(x);
-            return { place: { ...row, hours: row.operating_hours, images: x.thumbnailUrl ? [{ image: x.thumbnailUrl }] : [] }, menu: {} };
+            return { backup: true, place: { ...row, hours: row.operating_hours, images: x.thumbnailUrl ? [{ image: x.thumbnailUrl }] : [] }, menu: {} };
           },
         },
       ],
-      14_000,
+      // litescrape's menu call takes 4-12 s; after 8 s SerpApi races in (no menu photos, but the card and hours).
+      8_000,
     );
     const pl = o.place ?? {};
     const menu = o.menu ?? {};
@@ -479,6 +494,7 @@ export async function placeDetails(placeId: string): Promise<PlaceDetails> {
           : pl.temporarily_closed || pl.business_status === 'CLOSED_TEMPORARILY' || /temporarily closed|closed temporarily/i.test(String(pl.open_state ?? ''))
             ? 'temporary'
             : null,
+      backup: !!o.backup || undefined,
       type: pl.type ?? '',
       highlights: (pl.extensions ?? []).flatMap((e: any) => Object.values(e ?? {}).flat()).filter((x: unknown) => typeof x === 'string').slice(0, 12) as string[],
       busy: pl.popular_times
@@ -489,7 +505,7 @@ export async function placeDetails(placeId: string): Promise<PlaceDetails> {
           }
         : null,
     };
-  });
+  }, { ttlFor: (d) => (d.backup ? 30 * MIN : Infinity) });
 }
 
 /* ----------------------------------------------------------------- reviews */
@@ -508,7 +524,7 @@ export type Review = {
 export async function placeReviews(placeId: string, opts: { sort?: 'newestFirst' | 'qualityScore' | 'ratingLow'; query?: string; num?: number } = {}) {
   const qp: Record<string, unknown> = { place_id: placeId, hl: 'en', sort_by: opts.sort ?? 'newestFirst', num: opts.query ? 20 : (opts.num ?? 50) };
   if (opts.query) qp.query = opts.query;
-  return cached('reviews', hash(qp), 2 * DAY, async () => {
+  return cached('reviews', hash(qp), DAY, async () => {
     const want = Number(qp.num);
     // Backup sources can't filter by keyword: fetch the newest ones and filter here.
     const kw = opts.query?.toLowerCase();
@@ -530,12 +546,12 @@ export async function placeReviews(placeId: string, opts: { sort?: 'newestFirst'
           name: 'apify',
           ok: nonEmpty,
           run: async () => {
-            const out = await monidRun<any>('apify', '/compass/google-maps-reviews-scraper', { body: { placeIds: [placeId], maxReviews: kw ? 50 : want, reviewsSort: opts.sort === 'ratingLow' ? 'lowestRanking' : opts.sort === 'qualityScore' ? 'mostRelevant' : 'newest', language: 'en', personalData: false } }, { maxCost: 0.02, timeoutMs: 35_000, attempts: 1 });
+            const out = await monidRun<any>('apify', '/compass/google-maps-reviews-scraper', { body: { placeIds: [placeId], maxReviews: kw ? 50 : want, reviewsSort: opts.sort === 'ratingLow' ? 'lowestRanking' : opts.sort === 'qualityScore' ? 'mostRelevant' : 'newest', language: 'en', personalData: false } }, { maxCost: 0.02, timeoutMs: 22_000, attempts: 1 });
             return keep((Array.isArray(out) ? out : (out?.items ?? [])).map(toLiteReview));
           },
         },
       ],
-      kw ? 15_000 : 11_000,
+      kw ? 9_000 : 7_000,
     );
     return rows.map(
       (r: any): Review => ({
@@ -801,7 +817,7 @@ export function scamSignals(reviews: Review[]): Scam {
  * into Apify (~$0.02) on every place page — not worth it for a bonus signal.
  */
 export const scamReviews = (placeId: string): Promise<Review[]> =>
-  cached('reviews-kw', hash([placeId, 'scam']), 2 * DAY, async () => {
+  cached('reviews-kw', hash([placeId, 'scam']), DAY, async () => {
     const out = await monidRun<any>('litescrape', '/google/reviews', { queryParams: { place_id: placeId, hl: 'en', sort_by: 'newestFirst', num: 20, query: 'scam' } }, { maxCost: 0.002, timeoutMs: 15_000, attempts: 1 });
     return ((out?.reviews ?? []) as any[]).map((r): Review => ({
       rating: r.rating,
