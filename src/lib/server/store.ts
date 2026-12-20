@@ -28,26 +28,21 @@ export async function getFile(ns: string, key: string, ext = 'json'): Promise<Bu
   }
 }
 
-/** JSON cache with TTL; concurrent callers for the same key share one in-flight promise. */
+/** JSON cache with TTL; concurrent callers for the same key share one in-flight promise.
+ * ttlFor lets a value pick a shorter life (e.g. a partial result); the TTL each caller passes still caps it. */
 const inflight = new Map<string, Promise<unknown>>();
 
-export async function cached<T>(ns: string, key: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
-  const raw = await getFile(ns, key);
-  if (raw) {
-    try {
-      const { t, v } = JSON.parse(raw.toString());
-      if (Date.now() - t < ttlMs) return v as T;
-    } catch {
-      /* corrupt entry: refetch */
-    }
-  }
+export async function cached<T>(ns: string, key: string, ttlMs: number, fn: () => Promise<T>, opts: { ttlFor?: (v: T) => number } = {}): Promise<T> {
+  const hit = await peek<T>(ns, key, ttlMs);
+  if (hit) return hit.v;
   const id = `${ns}/${key}`;
   const running = inflight.get(id);
   if (running) return running as Promise<T>;
   const p = (async () => {
     try {
       const v = await fn();
-      await putFile(ns, key, JSON.stringify({ t: Date.now(), v }));
+      const ttl = opts.ttlFor?.(v);
+      await putFile(ns, key, JSON.stringify({ t: Date.now(), v, ttl: ttl != null && Number.isFinite(ttl) ? ttl : undefined }));
       return v;
     } finally {
       inflight.delete(id);
@@ -57,5 +52,28 @@ export async function cached<T>(ns: string, key: string, ttlMs: number, fn: () =
   return p;
 }
 
+/** Read a cache entry without fetching: null when missing, corrupt or older than maxAgeMs. Default: any age (stale data, ignoring the entry's own ttl). */
+export async function peek<T>(ns: string, key: string, maxAgeMs = Infinity): Promise<{ v: T; age: number } | null> {
+  const raw = await getFile(ns, key);
+  if (!raw) return null;
+  try {
+    const { t, v, ttl } = JSON.parse(raw.toString());
+    const age = Date.now() - t;
+    return maxAgeMs === Infinity || age < Math.min(maxAgeMs, typeof ttl === 'number' ? ttl : Infinity) ? { v: v as T, age } : null;
+  } catch {
+    return null; // corrupt entry: refetch
+  }
+}
+
+/** Resolve with p, or with fallback after ms (p keeps running, e.g. to land in the cache for next time). Never rejects. */
+export function within<T, F = T>(p: Promise<T>, ms: number, fallback: F): Promise<T | F> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    p.catch(() => fallback),
+    new Promise<F>((ok) => { timer = setTimeout(() => ok(fallback), Math.max(0, ms)); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+export const MIN = 60_000;
 export const HOUR = 3600_000;
 export const DAY = 24 * HOUR;

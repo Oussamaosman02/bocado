@@ -19,6 +19,10 @@ import { isMapsLink, resolveMapsLink, readUrl, readFiles, type Attachment } from
 import { FU_RE, maybeFollowups, splitFollowups } from '../followups';
 import { tipsDigest } from '../scams';
 import { airQuality, airFact, type Air } from './air';
+import { peek, within } from './store';
+import type { Analysis } from './analyze';
+import type { PlaceDetails, Review } from './places';
+import type { DocPlace } from './docs';
 
 export type AgentEvent =
   | { t: 'status'; text: string }
@@ -85,7 +89,7 @@ const TOOLS: ToolDef[] = [
     url: { type: 'string' },
     question: { type: 'string', description: 'What to look for on that page' },
   }, ['url']),
-  fn('analyze_place', 'Deep check of ONE place by specialist agents: reads menu photos for real prices, estimates cost per person incl. service/VAT, checks the user\'s diet (e.g. hidden pork), detects fake reviews, summarises Chinese travellers. ~10-25 s. Use on the 2-4 best candidates, in parallel.', {
+  fn('analyze_place', 'Deep check of ONE place by specialist agents: reads menu photos for real prices, estimates cost per person incl. service/VAT, checks the user\'s diet (e.g. hidden pork), detects fake reviews, summarises Chinese travellers. Answers in ≤12 s (cached per place for 24 h, any focus): when the deep check is still running it returns a quick check with partial=true and not_checked_yet; call it again later for the rest. Use on the 2-4 best candidates, in parallel.', {
     place_id: { type: 'string' },
     focus: { type: 'string', description: 'What the user wants from this place right now' },
   }, ['place_id']),
@@ -107,17 +111,52 @@ const TOOLS: ToolDef[] = [
     kind: { type: 'string', enum: ['photo', 'infographic'] },
     aspect_ratio: { type: 'string', enum: ['16:9', '9:16', '1:1', '4:3', '3:4'] },
   }, ['prompt', 'kind']),
-  fn('create_document', 'Hand off to the writer agent to create a shareable, printable (PDF) guide or slide deck from facts you gathered. Returns a URL.', {
+  fn('create_document', 'Create a shareable, printable (PDF) guide or slide deck from what you gathered, in ~5 s. The server builds it from the sections and places you pass: EVERY place you pass becomes a card (none are dropped), and rating, photo, price per person and the directions link are filled in from analyze_place / search_places data when you give place_id. Returns a URL.', {
     kind: { type: 'string', enum: ['guide', 'slides'] },
     title: { type: 'string' },
-    brief: { type: 'string', description: 'Audience, goal, tone, language, length' },
-    facts: { type: 'string', description: 'Everything the writer needs: places with names, prices (local + home currency), why, diet notes, maps URLs, opening hours. The writer must not invent anything.' },
+    lang: { type: 'string', description: 'ISO 639-1 language of the document, e.g. "es"' },
+    brief: { type: 'string', description: 'Audience, goal, tone: only used for the short intro' },
+    sections: {
+      type: 'array',
+      description: 'In order: one per day / meal / area / theme (a slide each for slides). Put every place the document must list here.',
+      items: {
+        type: 'object',
+        properties: {
+          heading: { type: 'string' },
+          body: { type: 'string', description: 'Optional short Markdown (max ~60 words): plan, tips, budget. Facts from tools only.' },
+          image: { type: 'string', description: 'Optional image URL for the section' },
+          places: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                place_id: { type: 'string', description: 'From search_places / open_link / analyze_place' },
+                name: { type: 'string' },
+                note: { type: 'string', description: 'One sentence: what to order / why go' },
+                price_min: { type: 'number', description: 'Per person, LOCAL currency, from analyze_place' },
+                price_max: { type: 'number' },
+                currency: { type: 'string', description: 'ISO code, e.g. "THB"' },
+                price: { type: 'string', description: 'Only when there are no numbers, e.g. "Price not checked"' },
+                diet: { type: 'string', description: 'Short badge, e.g. "Pork-free", "Contains pork", "Veggie options"' },
+                distance: { type: 'string', description: 'e.g. "650 m" (from route_times)' },
+                time: { type: 'string', description: 'e.g. "8 min walk" (from route_times)' },
+                maps_url: { type: 'string' },
+                image: { type: 'string', description: 'Photo URL from place_photos' },
+              },
+              required: ['name'],
+            },
+          },
+        },
+        required: ['heading'],
+      },
+    },
     images: {
       type: 'array',
-      description: 'Image URLs to use (real photos from place_photos, or generate_image results)',
+      description: 'Extra image URLs (cover first): real photos from place_photos, or generate_image results',
       items: { type: 'object', properties: { url: { type: 'string' }, caption: { type: 'string' } }, required: ['url'] },
     },
-  }, ['kind', 'title', 'brief', 'facts']),
+    facts: { type: 'string', description: 'Only when you cannot pass sections: free-text facts for the slow (~60 s) writer model' },
+  }, ['kind', 'title', 'sections']),
   fn('route_times', 'Real walking and driving distance + time from a hotel, address or place to up to 15 places (OpenStreetMap routing), with Google Maps directions links and a Grab/taxi time. Free, ~2-5 s. With to: [] it only locates the origin (returns its lat/lon, use them for search_places around the hotel).', {
     from: { type: 'string', description: 'Hotel/place name with its address as the user wrote it (e.g. "Sakura House: 15 ถนนสามล้าน ซอย6 Chiang Mai 50200"), a place_id, or "lat,lon"' },
     to: { type: 'array', items: { type: 'string' }, description: 'place_ids from search_places/open_link (max 15)' },
@@ -238,16 +277,20 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         return untrusted(`web ${r.url}`, `${r.title ? `Title: ${r.title}\n` : ''}${r.text || '(empty page: it may need JavaScript; try search_places or reviews instead)'}`);
       }
       case 'analyze_place': {
-        const r = await analyzePlace(a.place_id, input.prefs, a.focus ?? '');
-        cost += r.costUsd;
+        // Never waits on a slow provider: ≤12 s, then a quick check (partial) while the deep check keeps running into the cache.
+        const r = await analyzePlace(a.place_id, input.prefs, a.focus ?? '', { budgetMs: 12_000 });
+        // Only a deep check run for this call costs now (a cached one was paid when it ran; a quick check is free).
+        cost += !r.partial && Date.now() - Date.parse(r.generatedAt) < 60_000 ? r.costUsd : 0;
         const pp = { low: r.cost.low, typical: r.cost.typical, high: r.cost.high, low_eur: toEur(r.cost.low), typical_eur: toEur(r.cost.typical), high_eur: toEur(r.cost.high), includes_service_vat: r.cost.includesExtras, extras_note: r.cost.extrasNote, typical_order: r.cost.typicalOrder.map((x) => ({ ...x, price_eur: toEur(x.price) })) };
         const must = r.mustOrder.map((x) => ({ ...x, price_eur: toEur(x.price) }));
         // Facts that follow-up turns need (they don't see this tool output again).
         ctx.push(
-          `${r.name}=${r.placeId} [${r.verdict}; ~${r.currency}${r.cost.typical ?? '?'} (€${toEur(r.cost.typical) ?? '?'}) pp${r.cost.includesExtras ? ' incl. service/VAT' : ''}; diet ${r.diet.fits}: ${r.diet.note.slice(0, 120)}; avoid: ${r.diet.avoid.slice(0, 4).join('/') || '-'}; must: ${must.slice(0, 3).map((m) => `${m.name} ${m.price ?? '?'}`).join('/') || '-'}; trust ${r.trust.score}${r.closure && r.closure.status !== 'open' && r.closure.status !== 'unknown' ? `; CLOSURE ${r.closure.status}: ${r.closure.reasons.join('/').slice(0, 140)}` : ''}${r.scam && r.scam.level !== 'none' ? `; SCAM reports ${r.scam.count}/${r.scam.total}: ${r.scam.kinds.slice(0, 3).join('/')}` : ''}${r.hygiene && r.hygiene.level !== 'none' ? `; FOOD-SAFETY reports ${r.hygiene.count}/${r.hygiene.total}: ${r.hygiene.kinds.slice(0, 3).join('/')}` : ''}${r.hygiene?.positives.length ? `; hygiene+: ${r.hygiene.positives.map((p) => p.label).join('/')}` : ''}]`,
+          `${r.name}=${r.placeId} [${r.partial ? 'QUICK CHECK ONLY; ' : ''}${r.verdict}; ~${r.currency}${r.cost.typical ?? '?'} (€${toEur(r.cost.typical) ?? '?'}) pp${r.cost.includesExtras ? ' incl. service/VAT' : ''}; diet ${r.diet.fits}: ${r.diet.note.slice(0, 120)}; avoid: ${r.diet.avoid.slice(0, 4).join('/') || '-'}; must: ${must.slice(0, 3).map((m) => `${m.name} ${m.price ?? '?'}`).join('/') || '-'}; trust ${r.trust.score}${r.closure && r.closure.status !== 'open' && r.closure.status !== 'unknown' ? `; CLOSURE ${r.closure.status}: ${r.closure.reasons.join('/').slice(0, 140)}` : ''}${r.scam && r.scam.level !== 'none' ? `; SCAM reports ${r.scam.count}/${r.scam.total}: ${r.scam.kinds.slice(0, 3).join('/')}` : ''}${r.hygiene && r.hygiene.level !== 'none' ? `; FOOD-SAFETY reports ${r.hygiene.count}/${r.hygiene.total}: ${r.hygiene.kinds.slice(0, 3).join('/')}` : ''}${r.hygiene?.positives.length ? `; hygiene+: ${r.hygiene.positives.map((p) => p.label).join('/')}` : ''}]`,
         );
         return JSON.stringify({
-          name: r.name, verdict: r.verdict, headline: r.headline, currency: r.currency, cost_per_person: pp,
+          name: r.name, verdict: r.partial ? 'not checked yet (quick check)' : r.verdict, headline: r.headline, currency: r.currency, cost_per_person: pp,
+          partial: r.partial || undefined, not_checked_yet: r.missing,
+          google: r.google ? { rating: r.google.rating, reviews: r.google.reviews, price_band: r.google.price, open_state: r.google.openState, hours: r.google.hours } : undefined,
           diet: r.diet, match: r.match, must_order: must, trust: { score: r.trust.score, flags: r.trust.flags, note: r.trust.note },
           red_flags: r.redFlags, good_to_know: r.goodToKnow, chinese: r.chinese?.summary, reddit: r.reddit ? `${r.reddit.mentions} threads (${r.reddit.positive}+ / ${r.reddit.negative}-): ${r.reddit.summary}` : undefined, menu_price_notes: r.menu.priceNotes,
           menu_read: { from: r.menu.source, dishes: r.menu.items.length, priced: r.menu.items.filter((x) => x.price != null).length }, menu_link: r.menu.link ?? undefined,
@@ -258,8 +301,17 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         });
       }
       case 'place_reviews': {
-        const rs = await placeReviews(a.place_id, { query: a.query, sort: a.sort });
-        return untrusted('google-reviews', rs.slice(0, 25).map((r) => `${r.rating}★ ${r.date?.slice(0, 10)} (${r.reviewerReviews} reviews) ${r.pricePerPerson ? `[${r.pricePerPerson}/p] ` : ''}${r.text}`).join('\n'));
+        // Slow provider: after 12 s use the newest reviews already cached for this place (filtered by the word) instead of waiting.
+        let rs = await within(placeReviews(a.place_id, { query: a.query, sort: a.sort }), 12_000, null);
+        let head = '';
+        if (!rs) {
+          const kw = String(a.query ?? '').toLowerCase();
+          const base = await within(placeReviews(a.place_id, { sort: 'newestFirst', num: 50 }), 1_500, [] as Review[]);
+          if (!base.length) throw new Error('reviews provider slow');
+          rs = kw ? base.filter((r) => r.text.toLowerCase().includes(kw)) : base;
+          head = `(review search was slow: showing ${rs.length} of the ${base.length} newest reviews${kw ? ` that mention "${kw}"` : ''})\n`;
+        }
+        return head + untrusted('google-reviews', rs.slice(0, 25).map((r) => `${r.rating}★ ${r.date?.slice(0, 10)} (${r.reviewerReviews} reviews) ${r.pricePerPerson ? `[${r.pricePerPerson}/p] ` : ''}${r.text}`).join('\n'));
       }
       case 'chinese_travellers': {
         const notes = await xiaohongshu(a.keyword);
@@ -310,7 +362,7 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
         const doc = await writeDocument(a);
         cost += doc.cost;
         emit({ t: 'doc', url: `/a/${doc.id}`, title: a.title, kind: a.kind });
-        return JSON.stringify({ url: `/a/${doc.id}`, note: 'Tell the user the link; they can share it or Save as PDF from it.' });
+        return JSON.stringify({ url: `/a/${doc.id}`, places: doc.places, note: 'Tell the user the link; they can share it or Save as PDF from it.' });
       }
     }
     throw new Error(`unknown tool ${name}`);
@@ -368,7 +420,121 @@ export async function runAgent(input: AgentInput, emit: (e: AgentEvent) => void)
 
 /* ------------------------------------------------------ specialist: writer */
 
-async function writeDocument(a: { kind: 'guide' | 'slides'; title: string; brief: string; facts: string; images?: { url: string; caption?: string }[] }) {
+type DocPlaceIn = { place_id?: string; name?: string; note?: string; price_min?: number; price_max?: number; currency?: string; price?: string; diet?: string; distance?: string; time?: string; maps_url?: string; image?: string };
+type DocSectionIn = { heading?: string; body?: string; image?: string; places?: DocPlaceIn[] };
+export type DocInput = { kind: 'guide' | 'slides'; title: string; lang?: string; brief?: string; sections?: DocSectionIn[]; facts?: string; images?: { url: string; caption?: string }[] };
+
+const SYM: Record<string, string> = { THB: '฿', EUR: '€', USD: '$', GBP: '£', JPY: '¥', CNY: '¥', VND: '₫', KRW: '₩', INR: '₹', PHP: '₱', LAK: '₭', KHR: '៛', MYR: 'RM ', IDR: 'Rp ', SGD: 'S$' };
+const str = (v: unknown, max = 200) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined);
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : typeof v === 'string' && /^\d+(\.\d+)?$/.test(v.trim()) ? +v : undefined);
+const amount = (n: number, eur: boolean) => (eur && n < 10 ? n.toFixed(2).replace(/\.00$/, '') : Math.round(n).toLocaleString('en-US'));
+const range = (lo: number, hi: number, sym: string, eur: boolean) => (Math.abs(hi - lo) < (eur ? 0.05 : 0.5) ? `${sym}${amount(lo, eur)}` : `${sym}${amount(lo, eur)}–${amount(hi, eur)}`);
+
+/** Per-person price chips: local currency + EUR computed here (never by a model). */
+async function priceChips(lo: number | undefined, hi: number | undefined, currency: string | undefined) {
+  if (lo == null) lo = hi;
+  if (hi == null) hi = lo;
+  if (lo == null || hi == null) return {};
+  if (hi < lo) [lo, hi] = [hi, lo];
+  const cur = (currency ?? '').toUpperCase();
+  if (!/^[A-Z]{3}$/.test(cur)) return {};
+  const priceLocal = cur === 'EUR' ? undefined : range(lo, hi, SYM[cur] ?? `${cur} `, false);
+  try {
+    return { priceLocal, priceEur: cur === 'EUR' ? range(lo, hi, '€', true) : range(await convert(lo, cur, 'EUR'), await convert(hi, cur, 'EUR'), '€', true) };
+  } catch {
+    return { priceLocal }; // unknown currency or rates down: local price only
+  }
+}
+
+const directions = (name: string, id: string) => `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(name)}&destination_place_id=${encodeURIComponent(id)}`;
+
+/**
+ * Guide / slides built by the server from the orchestrator's sections and places (~1-5 s): every place given becomes a card,
+ * filled in from cached analyses / Google cards (rating, photo, price, directions). The model only writes a short subtitle + intro.
+ * Free-text facts without sections fall back to the full writer model (slow).
+ */
+export async function writeDocument(a: DocInput): Promise<{ id: string; cost: number; places: number }> {
+  const sectionsIn = (Array.isArray(a.sections) ? a.sections : []).filter((s) => s && (str(s.heading) || str(s.body) || s.places?.length));
+  if (!sectionsIn.length) return writeDocumentFromFacts({ ...a, brief: a.brief ?? '', facts: a.facts ?? '' });
+  const images = (a.images ?? []).filter((i) => safeImage(i.url));
+  // What we already know about each place (local cache reads, no network).
+  const ids = [...new Set(sectionsIn.flatMap((s) => s.places ?? []).map((p) => str(p?.place_id, 300)).filter(Boolean) as string[])];
+  const known = new Map(
+    await Promise.all(ids.map(async (id) => [id, { an: (await peek<Analysis>('analysis3', id))?.v, d: (await peek<PlaceDetails>('details2', id))?.v }] as const)),
+  );
+  const introP = docIntro(a, sectionsIn);
+
+  const place = async (p: DocPlaceIn): Promise<DocPlace> => {
+    const id = str(p.place_id, 300);
+    const { an, d } = (id && known.get(id)) || {};
+    const name = str(p.name, 120) ?? an?.name ?? d?.name ?? 'Place';
+    let lo = num(p.price_min);
+    let hi = num(p.price_max);
+    let cur = str(p.currency, 3);
+    // No price given: the deep check's cost per person (local currency) when we have it.
+    if (lo == null && hi == null && an && !an.missing?.some((m) => m.startsWith('AI')) && an.cost.typical) [lo, hi, cur] = [an.cost.low || an.cost.typical, an.cost.high || an.cost.typical, an.currency];
+    const chips = await priceChips(lo, hi, cur);
+    const rating = num(an?.google?.rating ?? d?.rating ?? undefined);
+    const reviews = an?.google?.reviews ?? d?.reviews ?? 0;
+    const stars = rating ? `★ ${rating.toFixed(1)}${reviews ? ` (${reviews.toLocaleString('en-US')})` : ''}` : undefined;
+    const band = an?.google?.price ?? d?.price;
+    return {
+      name,
+      mapsUrl: /^https:\/\//.test(p.maps_url ?? '') ? p.maps_url : id ? directions(name, id) : undefined,
+      price: chips.priceLocal || chips.priceEur ? undefined : (str(p.price, 60) ?? (band ? `${band} (Google range)` : undefined)),
+      ...chips,
+      diet: str(p.diet, 40),
+      note: [stars, str(p.note, 240)].filter(Boolean).join(' · ') || undefined,
+      image: safeImage(str(p.image, 2000)) ?? safeImage(an?.photos.place[0]) ?? safeImage(d?.photos[0]) ?? safeImage(an?.photos.visitors[0]),
+      distance: str(p.distance, 30),
+      time: str(p.time, 40),
+    };
+  };
+  const spare = images.slice(1);
+  const sections: DocSection[] = await Promise.all(
+    sectionsIn.map(async (s) => {
+      const image = safeImage(str(s.image, 2000));
+      const extra = !image && !s.places?.length ? spare.shift() : undefined;
+      return {
+        heading: str(s.heading, 160) ?? '',
+        body: str(s.body, 1500) ?? '',
+        image: image ?? extra?.url,
+        imageCaption: extra?.caption,
+        places: await Promise.all((s.places ?? []).filter(Boolean).map(place)),
+      };
+    }),
+  );
+  const intro = await introP;
+  if (intro.body) sections.unshift({ heading: intro.heading ?? '', body: intro.body, places: [] });
+  const firstPlaceImage = sections.flatMap((s) => [s.image, ...(s.places ?? []).map((p) => p.image)]).find(Boolean);
+  const doc = await saveDoc({ kind: a.kind, title: a.title, subtitle: intro.subtitle, lang: (str(a.lang, 5) ?? intro.lang)?.toLowerCase(), cover: safeImage(images[0]?.url) ?? firstPlaceImage, sections });
+  return { id: doc.id, cost: intro.cost, places: sections.reduce((n, s) => n + (s.places?.length ?? 0), 0) };
+}
+
+/** The only model call of a structured document: subtitle + a 2-3 sentence intro, tight token cap, 6 s max.
+ * On the fast flash-lite model (the analyst role): the writer model took 3-8+ s for these 300 tokens. */
+async function docIntro(a: DocInput, sections: DocSectionIn[]): Promise<{ subtitle?: string; heading?: string; body?: string; lang?: string; cost: number }> {
+  const outline = sections.map((s) => `- ${s.heading ?? ''}: ${(s.places ?? []).map((p) => [p?.name, p?.note].filter(Boolean).join(' — ')).join('; ')}`).join('\n').slice(0, 3000);
+  const r = await within(
+    chatJson<any>({
+      ...modelFor('analyst'),
+      task: 'writer-intro',
+      maxTokens: 350,
+      timeoutMs: 6_000,
+      messages: [
+        { role: 'system', content: `You write the opening of a ${a.kind === 'slides' ? 'slide deck' : 'printable food guide'}. Use ONLY the outline: never add places, prices, hours or facts. Language: ${a.lang ? `ISO ${a.lang}` : 'the language of the title'}. No HTML. ${UNTRUSTED_RULE}\nReturn JSON {"lang": ISO 639-1, "subtitle": string (max 16 words), "intro_heading": string (2-4 words), "intro": string (2-3 sentences, max 60 words, Markdown allowed)}.` },
+        { role: 'user', content: `Title: ${a.title}\nBrief: ${a.brief ?? ''}\nOutline:\n${untrusted('outline', outline)}` },
+      ],
+    }),
+    6_000,
+    null,
+  );
+  if (!r) return { cost: 0 };
+  return { subtitle: str(r.data.subtitle, 200), heading: str(r.data.intro_heading, 60), body: str(r.data.intro, 600), lang: str(r.data.lang, 5), cost: r.cost };
+}
+
+/** Legacy path: free-text facts → the writer model lays out the whole document (50-90 s). */
+async function writeDocumentFromFacts(a: { kind: 'guide' | 'slides'; title: string; brief: string; facts: string; images?: { url: string; caption?: string }[] }) {
   const images = (a.images ?? []).filter((i) => safeImage(i.url));
   const { data, cost } = await chatJson<any>({
     ...modelFor('writer'),
@@ -379,7 +545,7 @@ async function writeDocument(a: { kind: 'guide' | 'slides'; title: string; brief
       {
         role: 'system',
         content: `You are a travel-magazine editor producing a ${a.kind === 'slides' ? 'slide deck (one section = one slide: short heading, 3-5 punchy bullets)' : 'printable, magazine-style guide: one short intro section, then sections of place cards (one card per place), optionally one closing tips section'}.
-Use ONLY the facts given; never invent places, prices, distances or hours. Write in the language of the brief/title. Markdown allowed in "body": **bold**, *italic*, bullet lists, [links](https://...). No HTML.
+Use ONLY the facts given; never invent places, prices, distances or hours. Include EVERY place in the facts as a card. Write in the language of the brief/title. Markdown allowed in "body": **bold**, *italic*, bullet lists, [links](https://...). No HTML.
 Be concise: section body max 50 words (max 3 bullets); don't repeat in the body what the place cards already say. Card "note": one sentence, max 20 words (what to order / why go).
 Every place card MUST have a price per person: "priceMin"/"priceMax" as plain numbers in the LOCAL currency from the facts (same number twice if single price; convert from the home currency only if that is all the facts give), and "currency" as its ISO code (e.g. "THB"). The euro price is computed by the server, don't write it. Only if the facts have no price at all: numbers null and "price" a short text like "Price not checked".
 "diet": short badge text if the facts say it — e.g. "Contains pork", "Pork-free", "Halal", "Veggie options" (in the document language) — else null. Flag any pork/lard risk.
@@ -390,53 +556,25 @@ Return JSON {"lang": string (ISO 639-1), "subtitle": string (max 18 words), "cov
       { role: 'user', content: `Title: ${a.title}\nBrief: ${a.brief}\nFacts:\n${a.facts}` },
     ],
   });
-  const SYM: Record<string, string> = { THB: '฿', EUR: '€', USD: '$', GBP: '£', JPY: '¥', CNY: '¥', VND: '₫', KRW: '₩', INR: '₹', PHP: '₱', LAK: '₭', KHR: '៛', MYR: 'RM ', IDR: 'Rp ', SGD: 'S$' };
-  const str = (v: unknown, max = 200) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined);
-  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : typeof v === 'string' && /^\d+(\.\d+)?$/.test(v.trim()) ? +v : undefined);
-  const amount = (n: number, eur: boolean) => (eur && n < 10 ? n.toFixed(2).replace(/\.00$/, '') : Math.round(n).toLocaleString('en-US'));
-  const range = (lo: number, hi: number, sym: string, eur: boolean) => (Math.abs(hi - lo) < (eur ? 0.05 : 0.5) ? `${sym}${amount(lo, eur)}` : `${sym}${amount(lo, eur)}–${amount(hi, eur)}`);
-  const place = async (p: any) => {
-    let lo = num(p.priceMin);
-    let hi = num(p.priceMax);
-    if (lo == null) lo = hi;
-    if (hi == null) hi = lo;
-    if (lo != null && hi != null && hi < lo) [lo, hi] = [hi, lo];
-    const cur = (str(p.currency, 3) ?? '').toUpperCase();
-    let priceLocal: string | undefined;
-    let priceEur: string | undefined;
-    if (lo != null && hi != null && /^[A-Z]{3}$/.test(cur)) {
-      priceLocal = cur === 'EUR' ? undefined : range(lo, hi, SYM[cur] ?? `${cur} `, false);
-      try {
-        priceEur = cur === 'EUR' ? range(lo, hi, '€', true) : range(await convert(lo, cur, 'EUR'), await convert(hi, cur, 'EUR'), '€', true);
-      } catch {
-        /* unknown currency or rates down: local price only */
-      }
-    }
-    return {
-      name: String(p.name ?? ''),
-      mapsUrl: /^https:\/\//.test(p.mapsUrl ?? '') ? p.mapsUrl : undefined,
-      price: priceLocal || priceEur ? undefined : str(p.price, 60),
-      priceLocal,
-      priceEur,
-      diet: str(p.diet, 40),
-      note: str(p.note, 240),
-      image: safeImage(str(p.image, 2000)),
-      distance: str(p.distance, 30),
-      time: str(p.time, 40),
-    };
-  };
+  const place = async (p: any): Promise<DocPlace> => ({
+    name: String(p.name ?? ''),
+    mapsUrl: /^https:\/\//.test(p.mapsUrl ?? '') ? p.mapsUrl : undefined,
+    ...(await priceChips(num(p.priceMin), num(p.priceMax), str(p.currency, 3))),
+    diet: str(p.diet, 40),
+    note: str(p.note, 240),
+    image: safeImage(str(p.image, 2000)),
+    distance: str(p.distance, 30),
+    time: str(p.time, 40),
+  });
   const sections: DocSection[] = await Promise.all(
-    (data.sections ?? []).slice(0, 30).map(async (s: any) => ({
-      heading: String(s.heading ?? ''),
-      body: String(s.body ?? ''),
-      image: safeImage(s.image ?? undefined),
-      imageCaption: s.imageCaption ?? undefined,
-      places: Array.isArray(s.places) ? await Promise.all(s.places.slice(0, 12).map(place)) : [],
-    })),
+    (data.sections ?? []).map(async (s: any) => {
+      const places = Array.isArray(s.places) ? await Promise.all(s.places.map(place)) : [];
+      return { heading: String(s.heading ?? ''), body: String(s.body ?? ''), image: safeImage(s.image ?? undefined), imageCaption: s.imageCaption ?? undefined, places: places.map((p, i) => (p.priceLocal || p.priceEur ? p : { ...p, price: str(s.places[i]?.price, 60) })) };
+    }),
   );
   const firstPlaceImage = sections.flatMap((s) => [s.image, ...(s.places ?? []).map((p) => p.image)]).find(Boolean);
   const doc = await saveDoc({ kind: a.kind, title: a.title, subtitle: str(data.subtitle, 200), lang: str(data.lang, 5)?.toLowerCase(), cover: safeImage(data.cover ?? undefined) ?? firstPlaceImage, sections });
-  return { id: doc.id, cost };
+  return { id: doc.id, cost, places: sections.reduce((n, s) => n + (s.places?.length ?? 0), 0) };
 }
 
 /** Debug log of each chat turn (question, tools, answer) under DATA_DIR/chatlog, one file per day. */
