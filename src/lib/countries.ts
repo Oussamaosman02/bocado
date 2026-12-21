@@ -22,7 +22,14 @@ export const COUNTRIES: Country[] = [
   { code: 'KR', name: 'South Korea', currency: 'KRW', lang: 'ko', bbox: [33, 38.7, 124.5, 131], pricingNotes: 'Prices include tax; no tipping. Many BBQ places require min. 2 portions.' },
   { code: 'JP', name: 'Japan', currency: 'JPY', lang: 'ja', bbox: [24, 45.6, 122.9, 146], pricingNotes: 'Prices may be shown before 10% tax (税抜). Izakaya may charge an otoshi/table charge (300-800 JPY). No tipping.' },
   { code: 'CN', name: 'China', currency: 'CNY', lang: 'zh-CN', bbox: [18, 53.6, 73.5, 135], pricingNotes: 'No tipping; card payments mostly via Alipay/WeChat Pay.' },
+  // Outside Asia: enough for the right currency, search language and tipping notes. Portugal before Spain (boxes overlap).
+  { code: 'PT', name: 'Portugal', currency: 'EUR', lang: 'pt', bbox: [36.9, 42.2, -9.6, -6.2], pricingNotes: 'VAT included. Bread, olives and butter put on the table (couvert) are charged if you eat them. Tipping is optional.' },
   { code: 'ES', name: 'Spain', currency: 'EUR', lang: 'es', bbox: [35.9, 43.8, -9.4, 4.4], pricingNotes: 'VAT included; "menú del día" lunch deals are the best value.' },
+  { code: 'FR', name: 'France', currency: 'EUR', lang: 'fr', bbox: [41.3, 51.1, -5.2, 9.6], pricingNotes: 'Service and VAT are included by law ("service compris"); tipping is optional. The "formule" or "menu" is the best-value set meal.' },
+  { code: 'IT', name: 'Italy', currency: 'EUR', lang: 'it', bbox: [36.6, 47.1, 6.6, 18.6], pricingNotes: 'A "coperto" (cover charge, often €1-4 per person) may be added; a "servizio" of 10-15% must be stated on the menu. Tipping is optional.' },
+  { code: 'GB', name: 'United Kingdom', currency: 'GBP', lang: 'en', bbox: [49.9, 60.9, -8.2, 1.8], pricingNotes: 'VAT included. A 12.5% "discretionary" service charge is often added to the bill; you may ask to remove it.' },
+  { code: 'MX', name: 'Mexico', currency: 'MXN', lang: 'es', bbox: [14.5, 32.7, -118.4, -86.7], pricingNotes: 'Prices include IVA (16% VAT). Tip 10-15% at sit-down restaurants; street stalls do not expect it. "$" on menus means pesos.' },
+  { code: 'US', name: 'United States', currency: 'USD', lang: 'en', bbox: [24.5, 49.4, -125, -66.9], pricingNotes: 'Menu prices exclude sales tax (about 4-10%) and tip; add 18-22% tip at sit-down restaurants.' },
 ];
 
 const FALLBACK: Country = { code: 'XX', name: 'Unknown', currency: 'USD', lang: 'en', bbox: [0, 0, 0, 0], pricingNotes: '' };
