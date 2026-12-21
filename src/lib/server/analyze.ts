@@ -551,7 +551,7 @@ const clashIn = (items: MenuItem[], prof: ReturnType<typeof normalizeProfile>) =
  */
 async function personalize(a: Analysis, prefs: Prefs, query: string, deadline = Date.now() + 3_000): Promise<Analysis> {
   const prof = normalizeProfile(prefs);
-  const country = countryByCode(a.cc) ?? countryAt(13.75, 100.5);
+  const country = countryByCode(a.cc) ?? countryAt(0, 0); // unknown → neutral fallback, never Thailand
   const out: Analysis = { ...a, focus: query || undefined };
   if (!a.google || Date.now() - Date.parse(a.google.checkedAt) > HOURS_TTL) {
     const d = await within(placeDetails(a.placeId, HOURS_TTL), Math.min(3_000, deadline - Date.now()), null);
@@ -644,5 +644,5 @@ function guessCountry(d: PlaceDetails): Country {
     const c = countryByName(name) ?? countryByName({ 'việt nam': 'Vietnam', 'viet nam': 'Vietnam', 'korea': 'South Korea' }[name.toLowerCase()]);
     if (c) return c;
   }
-  return countryAt(13.75, 100.5);
+  return countryAt(0, 0); // country not in the table: neutral fallback (USD), not Thailand
 }
