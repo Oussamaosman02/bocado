@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Times the slow chat-agent tools on real places/queries from the production logs: analyze_place and
+// Times the slow chat-agent tools on a few real places and queries: analyze_place and
 // search_places cold (empty cache) and warm, and create_document. Dev only: not part of the build.
 //
 //   node scripts/bench-agent-tools.mjs [--env path/to/.env] [--data dir] [--skip-doc] [--facts-from chatlog.jsonl]
@@ -51,8 +51,8 @@ async function time(label, fn) {
   console.log(`${(r.ms / 1000).toFixed(1).padStart(6)} s  ${label}  ${r.note}`);
 }
 
-const prefs = { diet: ['no-pork', 'no-alcohol'], partySize: 2, homeCurrency: 'EUR', chinese: false };
-// Places that production analysed again and again (Shino Sushi, Yakiyum, Chiang Mai), with focus strings from the logs.
+const prefs = { diet: ['halal'], partySize: 2, homeCurrency: 'EUR', chinese: false }; // any diet works; halal exercises the pork + alcohol checks
+// Example places (two in Hue, one in Chiang Mai) with the kind of focus a traveller asks for.
 const PLACES = [
   ['ChIJV8_8iv6hQTERhrjuhAfQZnk', 'Precio real de tablas de sushi de 20–30 piezas', 'Exact prices of sushi platters or sets 20–30 pieces'],
   ['ChIJz0AyyGuhQTERFNuEsSRYPEo', 'Is there an all-you-can-eat sushi buffet, price per adult', 'buffet ticket price'],
@@ -83,7 +83,7 @@ for (const s of SEARCHES) {
 }
 
 if (!process.argv.includes('--skip-doc') && agent.writeDocument) {
-  // The production failure: 64 restaurants, 16 were dropped by the writer model.
+  // Regression check: a 64-restaurant guide must keep all 64 cards (the old writer model dropped some).
   const many = Array.from({ length: 64 }, (_, i) => ({ name: `Restaurant ${i + 1}`, note: 'Michelin Guide Hanoi', maps_url: `https://www.google.com/maps/search/?api=1&query=Restaurant+${i + 1}+Hanoi` }));
   await time('create_document 64 places', async () => { const d = await agent.writeDocument({ kind: 'guide', title: 'Los 64 restaurantes de la Guía Michelin en Hanói', lang: 'es', brief: 'PDF en español, breve y práctico', sections: [{ heading: 'Bib Gourmand', places: many.slice(0, 32) }, { heading: 'Seleccionados', places: many.slice(32) }] }); return `${d.places} cards (/a/${d.id})`; });
   await time('create_document 3 analysed places', async () => { const d = await agent.writeDocument({ kind: 'guide', title: 'Sushi en Hanói para dos', lang: 'es', brief: 'Dos viajeros, sin cerdo ni alcohol', sections: [{ heading: 'Sushi', places: PLACES.map(([id]) => ({ place_id: id, name: '' })) }] }); return `${d.places} cards (/a/${d.id})`; });

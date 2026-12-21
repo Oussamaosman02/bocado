@@ -2,6 +2,7 @@ import type { APIRoute } from 'astro';
 import { guard, json } from '../../lib/server/guard';
 import { searchPlaces } from '../../lib/server/places';
 
+/** POST {q, lat, lon, openNow?, multilingual?, cc?} → places ranked for that spot (see searchPlaces). Needs the access code. */
 export const POST: APIRoute = async ({ request }) => {
   const blocked = guard(request, 'search', 30);
   if (blocked) return blocked;

@@ -4,6 +4,7 @@ import { analyzePlace, type Prefs } from '../../lib/server/analyze';
 import { profileFromBody } from '../../lib/dishes';
 import { priceLevel } from '../../lib/server/fairprice';
 
+/** POST {placeId, prefs, query?} → the full AI check of one place (see analyzePlace), with prices in the user's currency. Needs the access code. */
 export const POST: APIRoute = async ({ request }) => {
   const blocked = guard(request, 'analyze', 20);
   if (blocked) return blocked;

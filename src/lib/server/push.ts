@@ -10,7 +10,17 @@ function setup() {
   const pub = process.env.VAPID_PUBLIC_KEY;
   const priv = process.env.VAPID_PRIVATE_KEY;
   ready = !!(pub && priv);
-  if (ready) setVapidDetails(env.publicUrl() || 'https://bocado.foodio.es', pub!, priv!);
+  if (!ready) return ready;
+  // The VAPID "subject" tells push services who to contact about this sender: it must be an https:// URL or a
+  // mailto: address. VAPID_SUBJECT wins; otherwise PUBLIC_URL (a bare host such as "food.example.com" gets https://).
+  const site = env.publicUrl();
+  const subject = process.env.VAPID_SUBJECT || (site ? (/^https?:\/\//.test(site) ? site : `https://${site}`) : 'mailto:admin@localhost');
+  try {
+    setVapidDetails(subject, pub!, priv!);
+  } catch (e) {
+    console.warn('web push disabled: bad VAPID settings', e); // never take the chat down because of push
+    ready = false;
+  }
   return ready;
 }
 

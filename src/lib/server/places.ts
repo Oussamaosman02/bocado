@@ -1,3 +1,12 @@
+/**
+ * Google Maps data: place search, details, reviews and the signals built from them.
+ *
+ * searchPlaces() searches in English, the local language and Chinese at once (locals and Chinese travellers often
+ * review in their own language), merges the results and ranks them by a Bayesian rating (bayes(): few reviews pull a
+ * score towards PRIOR_MEAN). It also tags "Locals' pick" / "中文 pick" / "Hidden gem" places and gives a cheap trust
+ * guess per place (listTrust). Data comes from Monid first, with backfill.ts racing other sources when it is slow.
+ * Everything is cached on disk under DATA_DIR (store.ts).
+ */
 import { monidRun } from './monid';
 import { firstGood, tregCall, fromSerperPlace, toLiteReview } from './backfill';
 import { cached, hash, within, MIN, HOUR, DAY, putFile, getFile } from './store';

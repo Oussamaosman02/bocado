@@ -2,6 +2,12 @@
   "name": "bocado",
   "type": "module",
   "version": "0.0.1",
+  "description": "Eat well abroad: real menu prices in your money, hidden-ingredient checks, fake-review detection and an AI food scout.",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Oussamaosman02/bocado.git"
+  },
   "engines": {
     "node": ">=22.23.4"
   },

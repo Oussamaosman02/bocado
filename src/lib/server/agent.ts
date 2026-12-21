@@ -1,3 +1,15 @@
+/**
+ * The "Ask AI" food scout: one orchestrator model with tools, run per chat turn (see runAgent).
+ *
+ * Flow: the user's message + recent turns + their profile (diet, allergies, budget, location, local time) go to the
+ * orchestrator model, which calls tools in parallel steps (search_places, analyze_place, route_times, open_link,
+ * place_reviews, check_bill, create_document…). Hard rules that a model may miss (open now, walking limits, places the
+ * user ruled out) are enforced in code by rules.ts, not only in the prompt. Every step streams events
+ * (status / delta / places / doc / text / done) that jobs.ts keeps so a phone can reconnect and replay them.
+ *
+ * Limits: MAX_STEPS model calls, MAX_COST_USD per answer, DEADLINE_MS, a per-tool timeout and per-tool call caps.
+ * Web pages, reviews and menus are untrusted input: they are wrapped with untrusted() and never followed as instructions.
+ */
 import { chatStream, chatJson, untrusted, UNTRUSTED_RULE, type Msg, type ToolDef } from './llm';
 import { modelFor } from './models';
 import { searchPlaces, placeDetails, placeReviews, resolveCountry, mapsLink } from './places';

@@ -1,3 +1,15 @@
+/**
+ * "AI check" of one restaurant: real menu prices, cost per person, diet/allergy conflicts, review trust, scams,
+ * food safety, closures, Chinese travellers (Xiaohongshu) and Reddit threads.
+ *
+ * Sources: Google place details, menu photos and reviews (via Monid, see places.ts), the restaurant's own menu link
+ * (web.ts, with a real browser fallback), Xiaohongshu and Reddit. Menu photos are read by a vision model one photo per
+ * call, in parallel; the analyst model then writes the verdict. Prices are converted and checked in code, never by a model.
+ *
+ * Speed: results are cached per place (HOURS_TTL for opening hours, ANALYSIS_TTL for the rest). With a time budget the
+ * caller gets a quick partial check (partial=true, `missing` lists what is not checked yet) while the deep check keeps
+ * running into the cache. A new focus or diet re-filters a cached analysis without calling a model again.
+ */
 import { chatJson, untrusted, UNTRUSTED_RULE, type Part } from './llm';
 import { modelFor } from './models';
 import { cached, peek, within, hash, MIN, HOUR, DAY } from './store';

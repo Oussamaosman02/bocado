@@ -1,5 +1,7 @@
-// node scripts/rules-check.mjs — open-hours, walking-limit and ruled-out rules on cases from the production chat logs.
-// Opening hours below are fixtures in Google's format (the logs do not store them); times and wording are the real ones.
+// node scripts/rules-check.mjs — checks the chat agent's hard rules (src/lib/server/rules.ts): opening hours at the
+// user's local time, walking limits read from the question, and places the user ruled out.
+// Cases are realistic examples in Spanish (the app answers in the user's language); opening hours are fixtures in
+// Google's text format, and the dates only set the local clock.
 import assert from 'node:assert/strict';
 import { localClock, openCheck, parseAsks, mergeAsks, asksLine, asksFromLine, parseHours, ruledOutBy, pickOf } from '../src/lib/server/rules.ts';
 
@@ -14,7 +16,7 @@ ok('parseHours: split day, past midnight, 24 h, closed', () => {
   assert.deepEqual(parseHours('07:00–22:30'), [[420, 1350]]);
 });
 
-// Hue, 2026-12-11T07:34Z: "Shino está cerrado" (the agent had said "abierto hasta las 22:00").
+// Example: a sushi place in Hue with a lunch break. Google still says "open, closes 10 PM", but at 14:34 it is closed.
 ok('Hue: Shino Sushi with a lunch break is closed at 14:34 local', () => {
   const clock = localClock('VN', 107.59, new Date('2026-12-11T07:34:00Z'));
   assert.equal(clock.label, 'Friday 14:34');
@@ -26,7 +28,7 @@ ok('Hue: Shino Sushi with a lunch break is closed at 14:34 local', () => {
   assert.match(c.why, /opens 17:00/);
 });
 
-// Ho Chi Minh City, Tuesday 2026-12-15T15:27Z = 22:27 local: "q esté cerca ... y q siga abierto", then "Cerrado".
+// Example: Ho Chi Minh City at 22:27 local, "q esté cerca ... y q siga abierto" (near and still open later).
 ok('HCMC 22:27: "siga abierto" needs the place open for 45 more minutes', () => {
   const clock = localClock('VN', 106.68, new Date('2026-12-15T15:27:00Z'));
   assert.equal(clock.label, 'Tuesday 22:27');
@@ -56,7 +58,7 @@ ok('Chiang Mai 21:12: "abierto ... al menos hasta las 23h"', () => {
   assert.equal(openCheck({ wednesday: '5 PM–12 AM' }, clock, asks.until).status, 'open');
 });
 
-ok('walking limits from the logs', () => {
+ok('walking limits from typical questions', () => {
   const clock = { min: 600 };
   assert.equal(parseAsks('Menos d 5 min andando ', clock).walkMax, 5); // a 9-min pick broke this
   assert.equal(parseAsks('necesitamos algo cerca, menos d 10 min andando y q sea western food', clock).walkMax, 10);

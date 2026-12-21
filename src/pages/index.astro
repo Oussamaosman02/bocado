@@ -315,6 +315,8 @@ const icon = (k: keyof typeof I, cls = '') => `<svg class="ic ${cls}" viewBox="0
         <button type="button" class="ghost wide tips-open" id="tipsOpen">🛡️ Before you go: common scams & price phrases</button>
         <button type="button" class="ghost wide tips-open" id="sickOpen">🤒 I got sick: what to do, pharmacy phrases, numbers</button>
         <label>Access code <input id="pKey" type="password" autocomplete="current-password" placeholder="from the owner" /></label>
+        <!-- AGPL-3.0 §13: people using a hosted copy must be offered its source. Forks: point this at your own repo. -->
+        <p class="hint source-note">Bocado is free software under the <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noopener">AGPL-3.0</a>. <a href="https://github.com/Oussamaosman02/bocado" target="_blank" rel="noopener">Source code</a></p>
         <div class="sheet-foot"><button value="save" class="primary wide" id="prefsSave">Save</button></div>
       </form>
     </dialog>

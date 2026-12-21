@@ -1317,3 +1317,5 @@ html, body { overscroll-behavior-y: none; }
 .callout .row button { flex: none; }
 /* location sheet search: the generic .sheet input rule drew a second box inside the search pill and clipped the placeholder */
 .sheet .searchbar input:not([type='checkbox']):not([type='range']) { border: 0; background: none; border-radius: 0; padding: 8px 0; width: auto; flex: 1; min-width: 0; text-overflow: ellipsis; }
+
+.source-note { margin: 4px 0 0; text-align: center; }

@@ -1,3 +1,9 @@
+/**
+ * Reading the open web safely: fetch public pages only (every redirect hop is checked against private and internal
+ * addresses, so a link in a chat cannot reach the server's own network), turn HTML into text, read PDFs and images
+ * with a vision model, resolve Google Maps links, and fall back to Browserbase (a real cloud browser) for menu pages
+ * that need JavaScript or block plain requests. Page text is always passed to models as untrusted content.
+ */
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { chat, untrusted, UNTRUSTED_RULE, type Part } from './llm';

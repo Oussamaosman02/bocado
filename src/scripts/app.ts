@@ -1,3 +1,12 @@
+/**
+ * The whole client: one page, four tabs (Explore, Map, Ask AI, Saved) plus sheets (filters, preferences, place
+ * details, converter, location, health and scam tips, the "show the cook" card).
+ *
+ * State lives in localStorage under bocado:* (store below, with size caps so it never fills up). Explore searches
+ * /api/search and ranks and filters locally; "AI check" calls /api/analyze; the chat streams NDJSON from /api/chat and
+ * reconnects to the same server job after the phone sleeps or the page reloads (see answer()). The map is Leaflet
+ * with OpenStreetMap tiles, loaded only when the Map tab opens. No framework: plain DOM and template strings.
+ */
 import { md, esc } from '../lib/md';
 import { hideFollowups, splitFollowups } from '../lib/followups';
 import { countryAt, countryByCode } from '../lib/countries';
